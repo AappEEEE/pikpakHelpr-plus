@@ -309,23 +309,20 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     candidates.value = new Map(candidates.value)
   }
   async function send(row, destination) {
-    let result, ownId = ''
-    try { result = await service.send(row, destination) }
-    catch (e) {
-      if (!e.uncertain) throw e
-      ownId = e.ownId || ''
-    }
+    const result = await service.send(row, destination)
+    let ownId = ''
     const gid = typeof result === 'string' ? result : result?.gid
     ownId = typeof result === 'object' ? result?.ownId || ownId : ownId
     // 先保留 RPC 回执。存储失败不会把已接收的任务误列为可重试。
     reload()
     ignored.delete(row.id)
-    const record = recordFor(row, destination, gid || '', gid ? 'accepted' : 'uncertain')
+    if (!gid) throw new Error('下载器未返回任务编号')
+    const record = recordFor(row, destination, gid, 'accepted')
     record.sourceKind = String(owner.value).startsWith('share:') ? 'share' : 'drive'
     record.shareId = record.sourceKind === 'share' ? String(owner.value).slice(6) : ''
     if (ownId) {
       record.repair = {
-        state: 'restored', ownId, gids: gid ? [gid] : [], forGid: gid || '',
+        state: 'restored', ownId, gids: [gid], forGid: gid,
         message: '已转存临时副本并交给下载器，完成后永久删除副本', at: Date.now(), updatedAt: Date.now()
       }
     }
@@ -334,7 +331,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
       record.parents = [...new Set([...record.parents, ...trailIds.slice(0, trailIds.indexOf(row.parent_id) + 1)])]
     }
     commit(new Map([[row.id, record]]))
-    return gid
+    return { gid, ownId }
   }
   async function retryRepair(row) {
     reload()

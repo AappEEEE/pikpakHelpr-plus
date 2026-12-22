@@ -70,23 +70,27 @@ test('串行取链，等待回执后才开始下一项，停止时保留未发�
   assert.equal(updates.length, 1)
 })
 
-test('无回执和明确失败分开，重试不提交已接收或待核对项', async () => {
+test('成功、失败、未发送分开，失败项可重试，成功项不再提交', async () => {
   const sent = []
   const result = await submitBatch([file('a'),file('b'),file('c')], async row => {
     if (row.id === 'b') throw Error('链接失败')
     return row.id === 'a' ? 'gid' : null
   }, noop, { interval: 0 })
   assert.equal(result.accepted,1)
-  assert.deepEqual(result.uncertain.map(x => x.id),['c'])
-  await submitBatch(result.failed, async row => {sent.push(row.id);return 'gid'}, noop)
-  assert.deepEqual(sent, ['b'])
+  assert.deepEqual(result.succeeded.map(x => x.id),['a'])
+  assert.deepEqual(result.failed.map(x => x.id),['b','c'])
+  assert.equal(result.failed[1].reason,'下载器未返回任务编号')
+  const retry = await submitBatch(result.failed, async row => {sent.push(row.id);return 'gid'}, noop)
+  assert.deepEqual(sent, ['b','c'])
+  assert.equal(retry.succeeded.length,2)
 })
 
-test('RPC 超时需核对，拒绝可重试，空链接禁止提交', async () => {
+test('RPC 超时和拒绝均作为可重试失败，空链接禁止提交', async () => {
   const item = { ...file('x'),path:[] }
   const config = { path:'',params:'' }
   const link = async () => ({ web_content_link: 'https://example.invalid/file' })
-  await assert.rejects(submitFile(item,config,link,async()=>{throw Error()}),{uncertain:true})
+  await assert.rejects(submitFile(item,config,link,async()=>{throw Error()}),/未收到下载器回执/)
+  await assert.rejects(submitFile(item,config,link,async()=>({})),/未返回任务编号/)
   await assert.rejects(submitFile(item,config,link,async()=>({error:{message:'Unauthorized'}})),/密钥/)
   await assert.rejects(submitFile(item,config,async()=>({}),()=>assert.fail()),/下载链接/)
 })

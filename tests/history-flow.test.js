@@ -64,31 +64,32 @@ test('批量提交、关闭重开、刷新进度、任务清理与增量再推�
   assert.equal(other.status(files[0]).label,'未推送')
 })
 
-test('响应丢失持久暂缓，明确失败可重试，允许本次推送不会抹掉待核对历史', async t => {
+test('明确失败不写入成功记录，可重新推送；成功项保留回执', async t => {
   const {service,mount} = setup(t)
   const api = await mount()
   const plan = await scan([file('a'),file('b')])
-  service.send = async row=>{throw Object.assign(new Error('timeout'),{uncertain:row.id==='a'})}
-  const result = await submitBatch(plan.items,x=>api.send(x,config),()=>{},{interval:0})
-  assert.equal(result.uncertain.length,1)
+  service.send = async row=>{
+    if(row.id==='a') throw new Error('下载器拒绝')
+    return {gid:'gid-b',ownId:''}
+  }
+  const result = await submitBatch(plan.items,async x=>(await api.send(x,config)).gid,()=>{},{interval:0})
   assert.equal(result.failed.length,1)
+  assert.equal(result.accepted,1)
+  assert.equal(result.succeeded[0].gid,'gid-b')
   api.close()
   const second = await mount()
-  assert.equal(second.status(file('a')).label,'待核对')
-  assert.equal(second.status(file('b')).label,'未推送')
-  second.allow(file('a'))
   assert.equal(second.status(file('a')).label,'未推送')
-  const third = await mount()
-  assert.equal(third.status(file('a')).label,'待核对')
-  third.mark(file('a'))
-  assert.equal(third.status(file('a')).label,'已推送')
+  assert.equal(second.status(file('b')).label,'已推送')
+  service.send = async row=>({gid:'gid-'+row.id,ownId:''})
+  await second.send(file('a'),config)
+  assert.equal(second.status(file('a')).label,'已推送')
 })
 
 test('本地写入异常不把已接收的 RPC 回执计为失败项', async t => {
   const {service,mount} = setup(t)
   service.storage.saveHistory=()=>{throw new Error('quota')}
   const api=await mount()
-  assert.equal(await api.send(file('a'),config),'gid-a')
+  assert.deepEqual(await api.send(file('a'),config),{gid:'gid-a',ownId:''})
   assert.match(api.storageNote.value,/写入失败/)
   await api.sync()
   assert.equal(api.status(file('a')).label,'已推送')
@@ -97,11 +98,13 @@ test('本地写入异常不把已接收的 RPC 回执计为失败项', async t =
 test('临时转存副本编号随历史保存，下载完成后交给清理流程', async t => {
   const {service,mount}=setup(t)
   let cleaned
-  service.send=async row=>({gid:'gid-'+row.id,ownId:'own-'+row.id})
+  let received
+  service.send=async (row,destination)=>{received=destination;return {gid:'gid-'+row.id,ownId:'own-'+row.id}}
   service.recover=async()=>false
   service.cleanup=async record=>{cleaned=record}
   const api=await mount()
-  assert.equal(await api.send(file('a'),config),'gid-a')
+  assert.deepEqual(await api.send(file('a'),{...config,restoreFirst:true}),{gid:'gid-a',ownId:'own-a'})
+  assert.equal(received.restoreFirst,true)
   assert.equal(api.status(file('a')).record.repair.ownId,'own-a')
   assert.equal(api.status(file('a')).temp,true)
   assert.equal(api.status(file('a')).direct,false)
@@ -111,19 +114,15 @@ test('临时转存副本编号随历史保存，下载完成后交给清理流�
   assert.equal(api.status(file('a')).label,'已完成')
 })
 
-test('RPC 回执不明时仍保留临时副本编号，人工核对任务后可清理', async t => {
+test('临时转存重试失败时抛出可操作错误且不记成功，后续仍可再次重试', async t => {
   const {service,mount}=setup(t)
   let cleaned
-  service.send=async()=>{throw Object.assign(new Error('timeout'),{uncertain:true,ownId:'own-a'})}
-  service.recover=async()=>false
-  service.cleanup=async record=>{cleaned=record}
+  let attempts=0
+  service.send=async()=>{attempts++;throw new Error('临时转存失败')}
   const api=await mount()
-  assert.equal(await api.send(file('a'),config),undefined)
-  assert.equal(api.status(file('a')).label,'待核对')
-  assert.equal(api.status(file('a')).record.repair.ownId,'own-a')
-  api.mark(file('a'),{gid:'gid-a',status:'active'})
-  assert.equal(api.status(file('a')).record.repair.gids[0],'gid-a')
-  service.tasks=async()=>new Map([['gid-a',{gid:'gid-a',status:'complete',size:100}]])
-  await api.sync()
-  assert.equal(cleaned.repair.ownId,'own-a')
+  await assert.rejects(api.send(file('a'),{...config,restoreFirst:true}),/临时转存失败/)
+  assert.equal(attempts,1)
+  assert.equal(api.status(file('a')).state,'new')
+  await assert.rejects(api.send(file('a'),{...config,restoreFirst:true}),/临时转存失败/)
+  assert.equal(attempts,2)
 })

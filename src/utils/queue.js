@@ -1,5 +1,5 @@
 export const isFolder = item => item.kind === 'drive#folder'
-export const isVideo = item => item.file_category === 'VIDEO' || /\.(mp4|mkv|mov|avi|m4v|webm|ts|wmv|flv)$/i.test(item.name)
+export const isVideo = item => item.file_category === 'VIDEO' || /\.(mp4|mkv|mov|avi|m4v|webm|ts|wmv|flv|m2ts|mpg|mpeg|rmvb|vob|3gp|mts)$/i.test(item.name)
 export function matches(item, filter) {
   if (isFolder(item)) return true
   return (!filter.video || isVideo(item)) && (!filter.min || Number(item.size) >= filter.min * 1048576)
@@ -49,7 +49,7 @@ export async function scanSelection(rows, list, filter, onProgress, cancelled) {
     } else if (row.kind !== 'drive#file') {
       failed.push({ name: row.name, reason: '无法识别项目类型' })
     } else {
-      const item = { id: row.id, name: row.name, size: row.size, path, parents, parent_id: row.parent_id }
+      const item = { id: row.id, name: row.name, size: row.size, file_category: row.file_category, path, parents, parent_id: row.parent_id }
       if (!allFiles.has(row.id)) allFiles.set(row.id, item)
       if (!matches(row, filter)) skipped.add(row.id)
       else if (!files.has(row.id)) files.set(row.id, item)
@@ -96,11 +96,11 @@ export async function scanSelection(rows, list, filter, onProgress, cancelled) {
   return { items: [...files.values()], allFiles: [...allFiles.values()], members, failed, skipped: skipped.size }
 }
 
-// 以 RPC 回执计数。只允许重试确定失败的项目，响应丢失时保留待核对状态。
+// 以标准 RPC 回执计数：成功返回任务编号，其余都是可重试的失败。
 export const linkInterval = 500
 export async function submitBatch(items, send, update, { stopped = () => false, interval = linkInterval } = {}) {
   const failed = []
-  const uncertain = []
+  const succeeded = []
   let next = 0
   let accepted = 0
   let paused = false
@@ -111,26 +111,26 @@ export async function submitBatch(items, send, update, { stopped = () => false, 
     const item = items[next++]
     try {
       const gid = await send(item)
-      if (!gid) throw Object.assign(new Error('未收到任务编号'), { uncertain: true })
+      if (!gid) throw new Error('下载器未返回任务编号')
       accepted++
+      succeeded.push({ ...item, gid })
     } catch (error) {
-      const target = error?.uncertain ? uncertain : failed
-      target.push({ ...item, reason: error?.message || '请求失败' })
+      failed.push({ ...item, reason: error?.message || '请求失败' })
       paused = !!error?.pauseBatch
     }
-    update({ accepted, failed: failed.length, uncertain: uncertain.length })
+    update({ accepted, failed: failed.length })
   }
-  return { accepted, failed, uncertain, unsent: items.slice(next), paused }
+  return { accepted, failed, succeeded, unsent: items.slice(next), paused }
 }
 
-// 重试只替换实际处理的条目。未勾选的失败项仍留在清单，回执不明的任务绝不自动重发。
+// 重试只替换实际处理的条目；已成功的不再出现在失败列表。
 export function mergeResult(previous, batch, done) {
   const attempted = new Set(batch.map(f => f.id))
   const keep = f => !attempted.has(f.id)
   return {
     accepted: previous.accepted + done.accepted,
+    succeeded: [...previous.succeeded.filter(keep), ...done.succeeded],
     failed: [...previous.failed.filter(keep), ...done.failed],
-    unsent: [...previous.unsent.filter(keep), ...done.unsent],
-    uncertain: [...previous.uncertain, ...done.uncertain]
+    unsent: [...previous.unsent.filter(keep), ...done.unsent]
   }
 }

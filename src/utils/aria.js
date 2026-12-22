@@ -36,11 +36,12 @@ export async function submitFile(item, config, fetchLink, rpc, onFetched) {
   let response
   try {
     response = await rpc(config, 'aria2.addUri', [[link], options])
-  } catch {
-    throw Object.assign(new Error('未收到 RPC 回执'), { uncertain: true })
+  } catch (error) {
+    throw new Error('未收到下载器回执，请到下载器确认后再重试：' + (error?.message || '连接失败'))
   }
   if (response?.error) {
-    throw new Error(response.error.message === 'Unauthorized' ? 'RPC 密钥错误' : 'Aria2 拒绝任务')
+    throw new Error(response.error.message === 'Unauthorized' ? 'RPC 密钥错误' : '下载器拒绝任务')
   }
-  return typeof response?.result === 'string' ? response.result : null
+  if (typeof response?.result !== 'string' || !response.result) throw new Error('下载器未返回任务编号')
+  return response.result
 }

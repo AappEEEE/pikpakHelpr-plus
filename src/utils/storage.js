@@ -14,7 +14,7 @@ export function getAriaConfig() {
     return {
       downloader: 'aria2', ...config,
       restoreFirst: config.restoreFirst === true,
-      autoEmptyTrash: config.autoEmptyTrash === true
+      autoEmptyTrash: config.autoEmptyTrash !== false
     }
   }
   const host = localStorage.getItem('ariaHost') || ''
@@ -25,11 +25,11 @@ export function getAriaConfig() {
     token: localStorage.getItem('ariaToken') || '',
     params: localStorage.getItem('ariaParams') || '',
     restoreFirst: false,
-    autoEmptyTrash: false
+    autoEmptyTrash: true
   }
 }
 
-export function validateConfig({ host, path, token, params, downloader = 'aria2', restoreFirst = false, autoEmptyTrash = false }) {
+export function validateConfig({ host, path, token, params, downloader = 'aria2', restoreFirst = false, autoEmptyTrash = true }) {
   let url
   try { url = new URL(host) } catch { throw new Error('请填写完整的 RPC 地址') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
@@ -39,7 +39,7 @@ export function validateConfig({ host, path, token, params, downloader = 'aria2'
     downloader: Object.hasOwn(downloaders, downloader) ? downloader : 'aria2',
     host: url.href, path: path.trim(), token, params: params.trim(),
     restoreFirst: restoreFirst === true,
-    autoEmptyTrash: autoEmptyTrash === true
+    autoEmptyTrash: autoEmptyTrash !== false
   }
 }
 

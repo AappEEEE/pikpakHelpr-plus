@@ -1,6 +1,6 @@
 import { readTasks } from '../utils/history.js'
 import {
-  deleteOwnFilesPermanently, emptyTrash, findShareAncestors, getDownload, getOwnDownload,
+  deleteOwnFilesPermanently, emptyTrash as emptyPikPakTrash, findShareAncestors, getDownload, getOwnDownload,
   getQuotaAbout, getTransferQuota, pushToAria, restoreShareFile, shareRestoreToken
 } from '../api/index.js'
 import {
@@ -131,7 +131,7 @@ async function sweepTempCleanup() {
       const plan = emptyTrashPlan(tasks, readTrashAuto())
       if (trashPlanReady(plan)) {
         try {
-          await emptyTrash()
+          await emptyPikPakTrash()
           saveTrashAuto(trashEmptySucceeded(readTrashAuto(), plan.fresh, Date.now()))
           emptied = true
         } catch {
@@ -192,12 +192,7 @@ export function useAria2Connection() {
         const trackedId = ownId || error?.ownId || ''
         if (!trackedId) throw error
         trackTemp(target.host, { ownId: trackedId, pending: true })
-        if (error?.uncertain) {
-          // 回执不明时保留临时副本编号，后续核对到任务后仍可自动清理。
-          error.ownId = trackedId
-          throw error
-        }
-        // 下载器明确拒绝，没有任务会使用该副本，立即尽力清理避免占用网盘空间。
+        // 本次提交没有成功回执，立即尽力清理刚创建的副本，避免占用网盘空间。
         try {
           await purgeTrackedTemp(trackedId)
           dropTemp(trackedId)
@@ -208,6 +203,16 @@ export function useAria2Connection() {
         }
         throw error
       }
+    },
+    async emptyTrash() {
+      await emptyPikPakTrash()
+      // 手动清空后把当前已完成任务记为已处理，避免后台随后再次清空。
+      try {
+        const target = validateConfig(getAriaConfig())
+        const tasks = await readTasks((method, args) => rpc(target, method, args))
+        const gids = [...tasks.values()].filter(t => t.status === 'complete').map(t => t.gid)
+        saveTrashAuto(trashEmptySucceeded(readTrashAuto(), gids, Date.now()))
+      } catch { /* 额度栏已清空成功；后台只会按自身状态继续处理 */ }
     },
     async recover(record, config, checkpoint = async () => {}) {
       const target = validateConfig(config)
