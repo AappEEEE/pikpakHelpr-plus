@@ -1,12 +1,11 @@
 import { readTasks } from '../utils/history.js'
 import {
-  findShareAncestors, getDownload, getOwnDownload, getQuotaAbout, getTransferQuota,
-  pushToAria, restoreShareFile,
-  shareRestoreToken, trashOwnFiles
+  deleteOwnFilesPermanently, emptyTrash, findShareAncestors, getDownload, getOwnDownload,
+  getQuotaAbout, getTransferQuota, pushToAria, restoreShareFile, shareRestoreToken
 } from '../api/index.js'
 import {
   readHistory, saveHistory, canPersist, getAriaConfig, saveAriaConfig, validateConfig, buildAria2Payload,
-  readTempCleanup, saveTempCleanup
+  readTempCleanup, saveTempCleanup, readTrashAuto, saveTrashAuto
 } from '../utils/storage.js'
 import { submitFile, fileOptions, resolveLink } from '../utils/aria.js'
 import { parseScope, repairOptions, retryGid } from '../utils/recovery.js'
@@ -14,13 +13,14 @@ import {
   CLEANUP_CLAIM_AGE, mergeTempCleanup, patchTempCleanup, pruneTempCleanup,
   removeTempCleanup, tempCleanupAction
 } from '../utils/tempCleanup.js'
+import { emptyTrashPlan, markTrashPending, trashEmptySucceeded, trashPlanReady } from '../utils/trashCleanup.js'
 
 function rpc(config, method, params = []) {
   const args = config.token ? ['token:' + config.token, ...params] : params
   return pushToAria(config.host, buildAria2Payload(method, args))
 }
 
-const trashLocks = new Map()
+const purgeLocks = new Map()
 let sweepJob = null
 
 function tempNotFound(error) {
@@ -44,14 +44,19 @@ function markTempCleaned(ownId) {
   }))
 }
 
+function markAutoEmptyPending() {
+  if (getAriaConfig().autoEmptyTrash !== true) return
+  saveTrashAuto(markTrashPending(readTrashAuto()))
+}
+
 function dropTemp(ownId) {
   if (!ownId) return
   saveTempCleanup(removeTempCleanup(readTempCleanup(), ownId))
 }
 
-async function trashTrackedTemp(ownId) {
+async function purgeTrackedTemp(ownId) {
   if (!ownId) return
-  const running = trashLocks.get(ownId)
+  const running = purgeLocks.get(ownId)
   if (running) return running
   const job = (async () => {
     let rows = readTempCleanup()
@@ -68,7 +73,7 @@ async function trashTrackedTemp(ownId) {
     }
     saveTempCleanup(patchTempCleanup(readTempCleanup(), ownId, { trashingAt: now }))
     try {
-      await trashOwnFiles(ownId)
+      await deleteOwnFilesPermanently(ownId)
     } catch (error) {
       if (tempNotFound(error)) {
         markTempCleaned(ownId)
@@ -83,21 +88,23 @@ async function trashTrackedTemp(ownId) {
       throw error
     }
     markTempCleaned(ownId)
-  })().finally(() => trashLocks.delete(ownId))
-  trashLocks.set(ownId, job)
+  })().finally(() => purgeLocks.delete(ownId))
+  purgeLocks.set(ownId, job)
   return job
 }
 
-// 全局清理不依赖提交对话框。只要任意 PikPak 页面可见，就定期核对下载器任务并回收临时副本。
+// 全局清理不依赖提交对话框。只要任意 PikPak 页面可见，就定期永久删除临时副本；
+// 用户开启 autoEmptyTrash 后，还会在发现新完成的 PikPak 任务时清空整个回收站。
 async function sweepTempCleanup() {
   if (sweepJob) return sweepJob
   sweepJob = (async () => {
     let rows = readTempCleanup()
     const kept = pruneTempCleanup(rows)
     if (kept.length !== rows.length) saveTempCleanup(kept)
-    if (!kept.length) return { checked: 0, cleaned: 0 }
     let target
     try { target = validateConfig(getAriaConfig()) } catch { return { checked: 0, cleaned: 0, waiting: true } }
+    const autoEmpty = target.autoEmptyTrash === true
+    if (!kept.length && !autoEmpty) return { checked: 0, cleaned: 0 }
     let tasks
     try { tasks = await readTasks((method, args) => rpc(target, method, args)) }
     catch { return { checked: 0, cleaned: 0, offline: true } }
@@ -115,11 +122,25 @@ async function sweepTempCleanup() {
       } else if (action === 'mark-missing') {
         saveTempCleanup(patchTempCleanup(readTempCleanup(), entry.ownId, { missingSince: Date.now() }))
       } else if (action === 'clean') {
-        try { await trashTrackedTemp(entry.ownId); cleaned++ }
+        try { await purgeTrackedTemp(entry.ownId); cleaned++ }
         catch { /* 保留队列，下次按退避时间重试 */ }
       }
     }
-    return { checked: kept.length, cleaned }
+    let emptied = false, emptyFailed = false
+    if (autoEmpty) {
+      const plan = emptyTrashPlan(tasks, readTrashAuto())
+      if (trashPlanReady(plan)) {
+        try {
+          await emptyTrash()
+          saveTrashAuto(trashEmptySucceeded(readTrashAuto(), plan.fresh, Date.now()))
+          emptied = true
+        } catch {
+          saveTrashAuto(markTrashPending(readTrashAuto()))
+          emptyFailed = true
+        }
+      }
+    }
+    return { checked: kept.length, cleaned, emptied, emptyFailed }
   })().finally(() => { sweepJob = null })
   return sweepJob
 }
@@ -178,7 +199,7 @@ export function useAria2Connection() {
         }
         // 下载器明确拒绝，没有任务会使用该副本，立即尽力清理避免占用网盘空间。
         try {
-          await trashTrackedTemp(trackedId)
+          await purgeTrackedTemp(trackedId)
           dropTemp(trackedId)
         }
         catch {
@@ -252,7 +273,11 @@ export function useAria2Connection() {
       const scope = parseScope(record)
       const repair = record.repair || {}
       const ownId = scope.kind === 'share' ? repair.ownId || '' : ''
-      if (ownId) await trashTrackedTemp(ownId)
+      if (ownId) {
+        await purgeTrackedTemp(ownId)
+        // 这里是“下载已完成”的清理路径；失败提交或缺失任务的兜底删除不应触发清空整个回收站。
+        markAutoEmptyPending()
+      }
       const gids = [...new Set([...(repair.gids || []), record.gid].filter(Boolean))]
       let failure
       for (const gid of gids) {

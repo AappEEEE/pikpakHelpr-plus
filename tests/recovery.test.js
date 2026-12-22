@@ -104,7 +104,7 @@ test('自动修复 416，完成后清理临时转存与重试任务', async t =>
   assert.equal(cleaned[0].repair.ownId, 'own-a')
   assert.equal(api.status(file('a')).label, '已完成')
   assert.equal(api.status(file('a')).record.repair.state, 'cleaned')
-  assert.equal(api.status(file('a')).record.repair.message, '下载完成，临时转存和重试任务已清理')
+  assert.equal(api.status(file('a')).record.repair.message, '下载完成，临时副本已永久删除，重试任务已清理')
   await api.sync()
   assert.equal(recovered.length, 1)
   assert.equal(cleaned.length, 1)

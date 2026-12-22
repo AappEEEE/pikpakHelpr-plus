@@ -31,6 +31,7 @@ const { status, category, remember, sync, syncing, syncTime, offline, storageNot
   useHistory(source, service, config, stage, rows, chosen, trail)
 const downloader = computed(() => downloaderName(config.value.downloader))
 const repairBusy = ref(false)
+const trashBusy = ref(false)
 const counters = computed(() => {
   const counts = { all: filtered.value.length, new: 0, failed: 0, partial: 0, sent: 0, check: 0, folder: 0 }
   for (const row of filtered.value) counts[category(row)]++
@@ -57,6 +58,7 @@ const selection = useBatchSelection(computed(() => batchPlan.value.send))
 const retrySelection = useBatchSelection(computed(() => splitPlan(retryRows.value, status).send))
 const tempFirst = computed(() => config.value.restoreFirst === true && sharePage)
 const tempSubmittedCount = computed(() => submitted.value.filter(f => status(f).temp).length)
+const directSubmittedCount = computed(() => submitted.value.filter(f => status(f).direct).length)
 
 async function checkLinks() {
   if (checking.value) { stoppingCheck.value = true; return }
@@ -136,6 +138,21 @@ async function refreshQuota(silent = false) {
   } catch (error) {
     if (run !== quotaRun) return
     quota.value = { ...quota.value, loading: false, error: error?.message || '账号额度读取失败' }
+  }
+}
+async function clearTrash() {
+  if (trashBusy.value || !service.emptyTrash) return
+  if (!window.confirm('将永久删除 PikPak 回收站中的全部文件（包括你手动删除的文件），且无法恢复。确定继续？')) return
+  trashBusy.value = true
+  notice.value = '正在清空回收站…'
+  try {
+    await service.emptyTrash()
+    await refreshQuota(true)
+    notice.value = 'PikPak 回收站已清空'
+  } catch (error) {
+    notice.value = '清空回收站失败：' + (error?.message || '请稍后重试')
+  } finally {
+    trashBusy.value = false
   }
 }
 function saved(value) {
@@ -263,7 +280,7 @@ async function retryDownload() {
   notice.value = '正在恢复下载链接并重新提交…'
   try {
     const ok = await retryRepair(inspected.value)
-    notice.value = ok ? '已重新提交，下载完成后会自动清理本次临时转存和重试任务。' : '修复未完成，请查看上方原因。'
+    notice.value = ok ? '已重新提交，下载完成后会永久删除本次临时副本并清理重试任务。' : '修复未完成，请查看上方原因。'
   } catch (error) {
     notice.value = error?.message || '修复未完成'
   } finally {
@@ -310,14 +327,15 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
       <div class="pp-scroll pp-detail">
         <h3>{{ inspected.name }}</h3>
         <p>{{ size(inspected.size) }}</p>
-        <p v-if="details.temp" class="pp-note pp-temp-note"><b>下载方式：临时转存</b> · 已先转存到自己的网盘再交给下载器，完成后自动清理临时副本。</p>
+        <p v-if="details.temp" class="pp-note pp-temp-note"><b>下载方式：临时转存</b> · 已先转存到自己的网盘再交给下载器，完成后永久删除临时副本。</p>
+        <p v-else-if="details.direct" class="pp-note pp-direct-note"><b>下载方式：直接下载（直链）</b> · {{ details.record?.sourceKind === 'share' ? '使用分享直链，没有转存临时副本。' : '直接读取你自己的网盘文件，没有创建临时转存。' }}</p>
         <template v-if="details.record">
           <p>{{ {push:'推送时间',accepted:'推送时间',sync:'同步识别时间',manual:'确认时间'}[details.record.origin] || '记录时间' }} · {{ new Date(details.record.at).toLocaleString() }}</p>
           <p>{{ details.record.path }}</p>
           <p v-if="details.record.gid">GID · {{ details.record.gid }}</p>
           <template v-if="details.record.repair">
             <p v-if="details.record.repair.state" class="pp-alert">
-              {{ {repairing:'正在自动修复',retried:'已自动重试',restored:'临时转存下载',failed:'自动修复未完成',cleaned:'下载完成并已清理'}[details.record.repair.state] || '自动修复' }}
+              {{ {repairing:'正在自动修复',retried:'已自动重试',restored:'临时转存下载',failed:'自动修复未完成',cleaned:'下载完成并已永久清理'}[details.record.repair.state] || '自动修复' }}
               <template v-if="details.record.repair.message"> · {{ details.record.repair.message }}</template>
             </p>
             <p v-if="details.record.repair.cleanupError" class="pp-alert">{{ details.record.repair.cleanupError }}（将自动重试清理）</p>
@@ -364,9 +382,13 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
             网盘空间 <b v-if="quota.space">{{ size(quota.space.used) }} / {{ size(quota.space.limit) }}</b>
             <b v-else>{{ quota.loading ? '读取中…' : '—' }}</b>
           </span>
+          <span v-if="quota.space && quota.space.trash != null" class="pp-quota-item" title="回收站中的文件仍占用网盘空间；脚本临时副本会直接永久删除，不进入回收站">
+            回收站 <b>{{ size(quota.space.trash) }}</b>
+          </span>
           <span class="pp-quota-item pp-quota-today" title="PikPak 未提供按日下载/转存用量接口">
             今日 <b>接口未提供</b>
           </span>
+          <button v-if="quota.space && quota.space.trash != null && service.emptyTrash" class="pp-link pp-quota-trash" :disabled="trashBusy || quota.loading" title="永久删除回收站中的全部文件" @click="clearTrash">{{ trashBusy ? '清空中…' : '清空回收站' }}</button>
           <button class="pp-link pp-quota-refresh" :disabled="quota.loading" @click="refreshQuota(false)">
             {{ quota.loading ? '刷新中' : '刷新额度' }}
           </button>
@@ -459,7 +481,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
         <BatchFilter v-if="!plan.failed.length && batchPlan.send.length" :selection="selection"/>
         <p v-if="batchPlan.pending.length" class="pp-alert">待核对文件已暂缓。点击对应标签确认旧任务或允许重推。</p>
         <p v-if="sharePage && !plan.failed.length && batchPlan.send.length" class="pp-note pp-temp-note">
-          <template v-if="tempFirst"><b>临时转存：</b>已登录时先转存到你的网盘再下载（每项消耗一次转存额度，完成后自动清理）；未登录且直链可用时仍直连。</template>
+          <template v-if="tempFirst"><b>临时转存：</b>已登录时先转存到你的网盘再下载（每项消耗一次转存额度，完成后永久删除临时副本）；未登录且直链可用时仍直连。</template>
           <template v-else><b>直链优先：</b>先尝试分享直链，只有下载器报 416 才转存并重试，不提前消耗转存额度；可在设置中开启“分享文件先转存再下载”。</template>
         </p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
@@ -477,9 +499,9 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
       </div>
       <div v-else-if="stage === 'result'" class="pp-body">
         <div class="pp-heading" role="status"><h3>提交结果</h3>
-          <span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}<template v-if="result.unsent.length"> · 未发送 {{ result.unsent.length }}</template><template v-if="tempSubmittedCount"> · 临时转存 {{ tempSubmittedCount }}</template></span>
+          <span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}<template v-if="result.unsent.length"> · 未发送 {{ result.unsent.length }}</template><template v-if="directSubmittedCount"> · 直链下载 {{ directSubmittedCount }}</template><template v-if="tempSubmittedCount"> · 临时转存 {{ tempSubmittedCount }}</template></span>
         </div>
-        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入下载器，实际下载进度请在下载器中查看。' }}<template v-if="tempSubmittedCount"> 本批有 {{ tempSubmittedCount }} 项通过临时转存下载，完成后会自动清理副本。</template></p>
+        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入下载器，实际下载进度请在下载器中查看。' }}<template v-if="directSubmittedCount || tempSubmittedCount"> 本批直链下载 {{ directSubmittedCount }} 项，临时转存 {{ tempSubmittedCount }} 项；临时副本完成后会永久删除。</template></p>
         <BatchFilter v-if="retryRows.length" :selection="retrySelection" retry :checking="checking" @check="checkLinks"/>
         <div class="pp-scroll">
           <div v-for="f in retryRows" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !retrySelection.checked(f) }">

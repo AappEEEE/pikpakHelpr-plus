@@ -105,6 +105,7 @@ dialog.pp-helper {
 .pp-helper .pp-quota-item b { color:var(--pp-text); font-weight:600; font-variant-numeric:tabular-nums; }
 .pp-helper .pp-quota-item progress { width:48px; height:5px; accent-color:var(--pp-blue); }
 .pp-helper .pp-quota-today b { color:#96621c; font-weight:550; }
+.pp-helper .pp-quota-trash { color:#a13a24; }
 .pp-helper .pp-quota-refresh { margin-left:auto; }
 .pp-helper .pp-quota-note, .pp-helper .pp-quota-error { margin-top:4px; line-height:1.45; color:var(--pp-muted); }
 .pp-helper .pp-quota-error { color:#ab3923; }
@@ -163,7 +164,9 @@ dialog.pp-helper {
 .pp-helper .pp-badge span { padding-left:6px; border-left:1px solid #8997a958; font-size:11px; }
 .pp-helper .pp-status { flex:none; display:inline-flex; align-items:center; gap:4px; min-width:0; }
 .pp-helper .pp-temp { flex:none; padding:3px 6px; border-radius:6px; background:#f0e9ff; color:#6540b5; font-size:11px; font-weight:550; white-space:nowrap; }
+.pp-helper .pp-direct { flex:none; padding:3px 6px; border-radius:6px; background:#e7f0ff; color:#175cc6; font-size:11px; font-weight:550; white-space:nowrap; }
 .pp-helper .pp-note.pp-temp-note { background:#f3eeff; color:#5c3a9f; }
+.pp-helper .pp-note.pp-direct-note { background:#e7f0ff; color:#175cc6; }
 .pp-helper .pp-badge:is([data-state=complete],[data-state=history]) { background:#e7f8ef; color:#137451; }
 .pp-helper .pp-badge:is([data-state=active],[data-state=accepted]) { background:#e7f0ff; color:#175cc6; }
 .pp-helper .pp-badge:is([data-state=possible],[data-state=uncertain],[data-state=paused],[data-state=partial],[data-state=waiting]) { background:#fff3dd; color:#935509; }

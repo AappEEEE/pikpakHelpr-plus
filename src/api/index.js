@@ -359,14 +359,56 @@ export async function restoreShareFile(shareId, fileIds, passCodeToken, { ancest
   throw new Error('恢复云端临时文件超时，请稍后重试')
 }
 
-export async function trashOwnFiles(fileIds) {
+async function waitForDriveTask(taskId, action, timeout = 60000, interval = 1000) {
+  if (!taskId) return
+  const until = Date.now() + timeout
+  while (Date.now() < until) {
+    let task
+    try {
+      task = await request(`https://api-drive.mypikpak.com/drive/v1/tasks/${encodeURIComponent(taskId)}`, {
+        headers: getHeader(), action: '查询' + action + '任务'
+      })
+    } catch (error) {
+      // 任务完成得很快时可能已经从任务列表移除，按已完成处理。
+      if (/not.?found|not exist|不存在/i.test(String(error?.message || ''))) return
+      throw error
+    }
+    const phase = String(task?.phase || task?.status || task?.state || '').toUpperCase()
+    if (/ERROR|FAILED|CANCEL/.test(phase)) {
+      throw new Error(task?.error_description || task?.error || (action + '失败'))
+    }
+    if (/COMPLETE|SUCCESS|FINISH|DONE/.test(phase) || Number(task?.progress) >= 100) return
+    await wait(interval)
+  }
+  throw new Error(action + '超时，请稍后重试')
+}
+
+function assertDriveResult(response, action) {
+  if (response?.error || response?.error_code || response?.error_description) {
+    throw pikpakError(200, response, action)
+  }
+  return response
+}
+
+// 删除脚本创建的临时副本。batchTrash 只是移入回收站，仍会占用网盘空间；
+// 这里按文件编号永久删除，不会动其他文件。
+export async function deleteOwnFilesPermanently(fileIds) {
   const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean)
   if (!ids.length) return {}
-  const response = await request('https://api-drive.mypikpak.com/drive/v1/files:batchTrash', {
-    method: 'POST', data: { ids }, headers: getHeader(), action: '清理临时转存文件'
-  })
-  if (response?.error || response?.error_code || response?.error_description) {
-    throw pikpakError(200, response, '清理临时转存文件')
-  }
+  const action = '永久删除临时转存文件'
+  const response = assertDriveResult(await request('https://api-drive.mypikpak.com/drive/v1/files:batchDelete', {
+    method: 'POST', data: { ids }, headers: getHeader(), action
+  }), action)
+  await waitForDriveTask(response?.task_id || response?.id, action)
+  return response
+}
+
+// 清空整个回收站是用户的显式选择；只由界面确认或 opt-in 的自动清理调用。
+export async function emptyTrash() {
+  const action = '清空回收站'
+  const response = assertDriveResult(await request('https://api-drive.mypikpak.com/drive/v1/files/trash:empty', {
+    method: 'PATCH', headers: getHeader(), action
+  }), action)
+  await waitForDriveTask(response?.task_id || response?.id, action)
   return response
 }

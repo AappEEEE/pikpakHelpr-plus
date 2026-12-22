@@ -34,7 +34,12 @@ test('临时转存记录带独立标记，不影响下载状态和操作文案',
   assert.equal(info.state, 'active')
   assert.equal(info.label, '下载中 34%')
   assert.equal(info.temp, true)
+  assert.equal(info.direct, false)
   assert.equal(describe(rec, empty).temp, false)
+  assert.equal(describe(rec, empty).direct, true)
+  assert.equal(describe({ ...rec, origin: 'sync' }, empty).direct, false)
+  assert.equal(describe({ ...rec, origin: 'manual' }, empty).direct, false)
+  assert.equal(describe({ ...rec, status: 'uncertain' }, empty).direct, false)
 })
 test('只有可信来源、完整路径、大小及唯一映射都一致才认领旧 GID', () => {
   const t = task('g1')

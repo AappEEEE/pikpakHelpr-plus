@@ -92,7 +92,9 @@ export function describe(record, tasks, offline = false) {
   else if (state === 'complete' && repair?.cleanupError) label = '已完成 · 待清理任务'
   if (state === 'active' && live?.size > 0) label += ' ' + Math.min(99, Math.floor(100 * live.done / live.size)) + '%'
   if (offline && live) label += ' · 上次'
-  return { state, label, record, temp: Boolean(repair?.ownId) }
+  const temp = Boolean(repair?.ownId)
+  const direct = !temp && ['push', 'accepted'].includes(record?.origin) && record?.status !== 'uncertain' && Boolean(record?.gid || record?.status === 'accepted')
+  return { state, label, record, temp, direct }
 }
 
 // 优先匹配 GID。仅当来源、大小、完整落盘路径和双向唯一性都能核对时才自动认领旧任务。

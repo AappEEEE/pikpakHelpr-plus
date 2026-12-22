@@ -127,7 +127,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
         ...current,
         repair: {
           ...current.repair, state: 'cleaned', cleanupDoneAt: Date.now(), cleanupError: '',
-          message: '下载完成，临时转存和重试任务已清理', updatedAt: Date.now()
+          message: '下载完成，临时副本已永久删除，重试任务已清理', updatedAt: Date.now()
         }
       }]]))
     } catch (error) {
@@ -244,7 +244,8 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
       const hint = possible.length === 1 ? describe(possible[0], tasks.value, offline.value).label : ''
       return {
         state: 'possible', label: '疑似已推送' + (hint ? ' · ' + hint : ''),
-        possible, record, temp: Boolean(record?.repair?.ownId)
+        possible, record, temp: Boolean(record?.repair?.ownId),
+        direct: describe(record, tasks.value, offline.value).direct
       }
     }
     return describe(record, tasks.value, offline.value)
@@ -325,7 +326,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     if (ownId) {
       record.repair = {
         state: 'restored', ownId, gids: gid ? [gid] : [], forGid: gid || '',
-        message: '已转存临时副本并交给下载器，完成后自动清理', at: Date.now(), updatedAt: Date.now()
+        message: '已转存临时副本并交给下载器，完成后永久删除副本', at: Date.now(), updatedAt: Date.now()
       }
     }
     const trailIds = trail.value.map(p => p.id).filter(id => id && id !== 'recent')
