@@ -67,6 +67,8 @@ test('只读取链不回传到 RPC，明确限流暂停后续项，不输出签�
   assert.throws(()=>readResponse(400,{error:'captcha_required'},'GET'),{pauseBatch:true})
   assert.throws(()=>readResponse(400,{error:'invalid_argument'},'GET'),{pauseBatch:false})
   assert.throws(()=>readResponse(400,'not-json','GET','取链'),/PikPak 取链失败 · HTTP 400/)
+  assert.deepEqual(readResponse(204, '', 'POST', '清理'), {})
+  assert.deepEqual(readResponse(200, null, 'POST', '清理'), {})
 })
 
 test('RPC 的 HTTP 错误仍按回执不明处理，不误判成取链失败', async () => {

@@ -13,3 +13,12 @@ export function pickDownloadLink(info) {
   }
   return ''
 }
+
+// 真正提交时，已登录且开启“先转存”就直接取自有副本，不再拿分享直链先失败一次。
+// 检查链接保持只读；未登录但分享直链可用时也保持直连，避免默认设置阻断免登录下载。
+export function shareLinkAction({ hasDirectLink = false, loggedIn = false, restoreFirst = false, restoreMissing = false } = {}) {
+  if (!restoreMissing) return hasDirectLink ? 'direct' : 'missing'
+  if (hasDirectLink && !(restoreFirst && loggedIn)) return 'direct'
+  if (!loggedIn) return 'login-required'
+  return 'restore'
+}

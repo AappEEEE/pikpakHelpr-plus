@@ -4,7 +4,7 @@ import Icon from './Icon.vue'
 import { downloaders, downloaderName } from '../utils/storage.js'
 const props = defineProps({ config: Object, service: Object })
 const emit = defineEmits(['save', 'back'])
-const form = reactive({ ...props.config })
+const form = reactive({ ...props.config, shareRestore: props.config.shareRestore !== false })
 const reveal = ref(false)
 const notice = ref('')
 const busy = ref(false)
@@ -49,6 +49,8 @@ async function apply(save) {
       </div>
       <label>服务器下载目录<input v-model.trim="form.path" :placeholder="'留空则使用 ' + downloaderName(form.downloader) + ' 默认目录'"></label>
       <label>其他参数<input v-model.trim="form.params" placeholder="例如 split=5;max-connection-per-server=5"></label>
+      <label class="pp-check"><input v-model="form.shareRestore" type="checkbox">分享文件先转存再下载（推荐）</label>
+      <p class="pp-note">开启后，已登录提交分享文件时会直接转存临时副本再下载，避免先拿旧直链失败一次；未登录且直链可用时仍直连。关闭后先试直链，遇到 416 再转存重试。每项转存会消耗额度，下载完成后自动清理临时副本。</p>
       <p v-if="form.downloader === 'mdm'" class="pp-note">MDM 设置：选项 → 远程 → aria2 RPC，勾选“响应 aria2 RPC 调用”和“允许网页使用”。默认地址为 http://127.0.0.1:6800/jsonrpc；如设置了密钥，请填到上方。网页下载器无法回传 416 任务状态，因此自动修复与清理仅对这里配置的下载器生效。</p>
       <p v-if="config.legacy" class="pp-note">保存后配置将写入此脚本的独立存储。旧版页面配置不会自动删除。</p>
       <p role="status">{{ notice }}</p>

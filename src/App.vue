@@ -13,6 +13,7 @@ const badges = pageBadges(service)
 const visible = ref(isPluginPage())
 const count = ref(0)
 let timer
+let cleanupTimer
 // 页面与用户脚本可能使用不同的 Vue 运行时，不能用 computed 跟踪站点 Pinia。
 function sync(force = false) {
   visible.value = isPluginPage()
@@ -23,18 +24,26 @@ function sync(force = false) {
 function refresh() {
   sync(true)
 }
+function runCleanup() {
+  if (!document.hidden) service.sweepTempCleanup?.().catch(() => {})
+}
 function closeDialog() {
   source.value = null
   refresh()
 }
 onMounted(() => {
   refresh()
+  runCleanup()
   document.addEventListener('visibilitychange', refresh)
+  document.addEventListener('visibilitychange', runCleanup)
   timer = setInterval(sync, 600)
+  cleanupTimer = setInterval(runCleanup, 10000)
 })
 onUnmounted(() => {
   clearInterval(timer)
+  clearInterval(cleanupTimer)
   document.removeEventListener('visibilitychange', refresh)
+  document.removeEventListener('visibilitychange', runCleanup)
   badges.clear()
 })
 </script>

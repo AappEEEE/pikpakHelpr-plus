@@ -2,9 +2,9 @@ import { GM_xmlhttpRequest } from '$'
 import { isSharePage, getShareId, getSharePageData } from '../utils/index.js'
 
 import { driveDeviceId } from '../utils/drive.js'
-import { readResponse } from '../utils/pikpakResponse.js'
+import { pikpakError, readResponse } from '../utils/pikpakResponse.js'
 import { collectPages } from '../utils/queue.js'
-import { pickDownloadLink } from '../utils/downloadLink.js'
+import { pickDownloadLink, shareLinkAction } from '../utils/downloadLink.js'
 
 // 对列表请求与 RPC 都校验 HTTP 状态，禁止把错误 JSON 当作空文件夹。
 async function request(url, { method = 'GET', data, headers = {}, action = '读取目录' } = {}) {
@@ -114,7 +114,7 @@ export function getList(parentId, cancelled) {
 
 // ── 下载链接 API ──
 
-export async function getDownload(id, { restoreMissing = false } = {}) {
+export async function getDownload(id, { restoreMissing = false, restoreFirst = false } = {}) {
   // 分享页：使用 share/file_info 接口
   if (isSharePage()) {
     const shareId = getShareId()
@@ -131,14 +131,17 @@ export async function getDownload(id, { restoreMissing = false } = {}) {
     const fileInfo = res?.file_info
     if (!fileInfo) throw new Error('无法获取下载链接：file_info 为空')
 
-    // 登录态下的部分受限分享只返回媒体元数据，不返回任何可用直链。
-    // 检查链接保持只读；真正提交时才在已登录的账号中转存临时副本并取新直链。
+    // 检查链接保持只读；真正提交时默认由已登录账号先转存临时副本再取新直链。
+    // 关闭“先转存”或未登录时仍优先直连，416 后再走转存恢复。
     const link = pickDownloadLink(fileInfo)
-    if (link) return { ...fileInfo, web_content_link: link }
-    if (!restoreMissing) {
+    const action = shareLinkAction({
+      hasDirectLink: !!link, loggedIn: !!headers.Authorization, restoreFirst, restoreMissing
+    })
+    if (action === 'direct') return { ...fileInfo, web_content_link: link }
+    if (action === 'missing') {
       throw new Error('分享接口未返回可用直链。该文件可能受分享权限或转码限制；请直接点“重试”或重新提交，脚本会在登录状态下转存临时副本。')
     }
-    if (!headers.Authorization) {
+    if (action === 'login-required') {
       throw new Error('分享接口未返回可用直链，且当前未登录 PikPak，无法转存临时副本。请登录并刷新分享页后重试。')
     }
 
@@ -146,10 +149,16 @@ export async function getDownload(id, { restoreMissing = false } = {}) {
     const restored = await restoreShareFile(shareId, [id], passCodeToken, { ancestors })
     const ownId = restored[id]
     if (!ownId) throw new Error('临时转存任务完成，但没有返回副本编号')
-    const ownInfo = await getOwnDownload(ownId)
-    const ownLink = pickDownloadLink(ownInfo)
-    if (!ownLink) throw new Error('临时副本已转存，但 PikPak 仍未返回可用直链，请稍后重试')
-    return { ...ownInfo, web_content_link: ownLink, restored_own_id: ownId }
+    try {
+      const ownInfo = await getOwnDownload(ownId)
+      const ownLink = pickDownloadLink(ownInfo)
+      if (!ownLink) throw new Error('临时副本已转存，但 PikPak 仍未返回可用直链，请稍后重试')
+      return { ...ownInfo, web_content_link: ownLink, restored_own_id: ownId }
+    } catch (error) {
+      // 副本已经创建；即使后续取链失败，也必须把编号交给清理队列，否则会遗留“Pack From Shared”文件。
+      if (error && typeof error === 'object') error.ownId = ownId
+      throw error
+    }
   }
 
   // 普通页面
@@ -350,10 +359,14 @@ export async function restoreShareFile(shareId, fileIds, passCodeToken, { ancest
   throw new Error('恢复云端临时文件超时，请稍后重试')
 }
 
-export function trashOwnFiles(fileIds) {
+export async function trashOwnFiles(fileIds) {
   const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean)
-  if (!ids.length) return Promise.resolve()
-  return request('https://api-drive.mypikpak.com/drive/v1/files:batchTrash', {
+  if (!ids.length) return {}
+  const response = await request('https://api-drive.mypikpak.com/drive/v1/files:batchTrash', {
     method: 'POST', data: { ids }, headers: getHeader(), action: '清理临时转存文件'
   })
+  if (response?.error || response?.error_code || response?.error_description) {
+    throw pikpakError(200, response, '清理临时转存文件')
+  }
+  return response
 }

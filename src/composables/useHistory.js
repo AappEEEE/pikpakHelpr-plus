@@ -242,7 +242,10 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     if (ignored.has(id) && record?.status === 'uncertain') return describe(null, tasks.value)
     if (possible?.length && !ignored.has(id)) {
       const hint = possible.length === 1 ? describe(possible[0], tasks.value, offline.value).label : ''
-      return { state: 'possible', label: '疑似已推送' + (hint ? ' · ' + hint : ''), possible, record }
+      return {
+        state: 'possible', label: '疑似已推送' + (hint ? ' · ' + hint : ''),
+        possible, record, temp: Boolean(record?.repair?.ownId)
+      }
     }
     return describe(record, tasks.value, offline.value)
   }
@@ -322,7 +325,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     if (ownId) {
       record.repair = {
         state: 'restored', ownId, gids: gid ? [gid] : [], forGid: gid || '',
-        message: '分享未返回直链，已转存临时副本并开始下载', at: Date.now(), updatedAt: Date.now()
+        message: '已转存临时副本并交给下载器，完成后自动清理', at: Date.now(), updatedAt: Date.now()
       }
     }
     const trailIds = trail.value.map(p => p.id).filter(id => id && id !== 'recent')

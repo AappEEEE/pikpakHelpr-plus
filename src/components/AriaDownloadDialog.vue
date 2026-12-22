@@ -7,6 +7,7 @@ import { useHistory } from '../composables/useHistory.js'
 import { splitPlan, needsCheck } from '../utils/history.js'
 import { downloaderName } from '../utils/storage.js'
 import { parseSpaceQuota, parseTransferQuota } from '../utils/quota.js'
+import { isSharePage } from '../utils/index.js'
 import { useBatchSelection } from '../composables/useBatchSelection.js'
 import BatchFilter from './BatchFilter.vue'
 import HistoryBadge from './HistoryBadge.vue'
@@ -44,6 +45,8 @@ const progress = ref({})
 const plan = ref({ items: [], failed: [], skipped: 0 })
 const emptyResult = () => ({ accepted: 0, failed: [], uncertain: [], unsent: [] })
 const result = ref(emptyResult())
+const submitted = ref([])
+const sharePage = isSharePage()
 const stopping = ref(false)
 const checking = ref(false)
 const stoppingCheck = ref(false)
@@ -52,6 +55,8 @@ const retryRows = computed(() => [...result.value.failed, ...result.value.unsent
 const batchPlan = computed(() => splitPlan(plan.value.items, status, includeSent.value))
 const selection = useBatchSelection(computed(() => batchPlan.value.send))
 const retrySelection = useBatchSelection(computed(() => splitPlan(retryRows.value, status).send))
+const tempFirst = computed(() => config.value.shareRestore !== false && sharePage)
+const tempSubmittedCount = computed(() => submitted.value.filter(f => status(f).temp).length)
 
 async function checkLinks() {
   if (checking.value) { stoppingCheck.value = true; return }
@@ -206,6 +211,7 @@ async function submit(retry = false) {
   if (!config.value.host) { settings.value = true; return }
   const batch = (retry ? retrySelection : selection).items.slice()
   if (!batch.length) return
+  if (!retry) submitted.value = []
   const prev = retry ? result.value : emptyResult()
   stopping.value = false
   const destination = { ...config.value }
@@ -239,6 +245,7 @@ async function sendBatch(batch, destination, prev, retry) {
     notice.value = '任务或页面已变化，尚未发送。请重新确认清单。'
     return
   }
+  submitted.value = [...new Set([...submitted.value, ...batch.map(f => f.id)])]
   const done = await submitBatch(batch, item => send(item, destination),
     step => { progress.value = { ...step, count: batch.length } },
     { stopped: () => stopping.value || source.route !== location.pathname })
@@ -303,13 +310,14 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
       <div class="pp-scroll pp-detail">
         <h3>{{ inspected.name }}</h3>
         <p>{{ size(inspected.size) }}</p>
+        <p v-if="details.temp" class="pp-note pp-temp-note"><b>下载方式：临时转存</b> · 已先转存到自己的网盘再交给下载器，完成后自动清理临时副本。</p>
         <template v-if="details.record">
           <p>{{ {push:'推送时间',accepted:'推送时间',sync:'同步识别时间',manual:'确认时间'}[details.record.origin] || '记录时间' }} · {{ new Date(details.record.at).toLocaleString() }}</p>
           <p>{{ details.record.path }}</p>
           <p v-if="details.record.gid">GID · {{ details.record.gid }}</p>
           <template v-if="details.record.repair">
             <p v-if="details.record.repair.state" class="pp-alert">
-              {{ {repairing:'正在自动修复',retried:'已自动重试',failed:'自动修复未完成',cleaned:'下载完成并已清理'}[details.record.repair.state] || '自动修复' }}
+              {{ {repairing:'正在自动修复',retried:'已自动重试',restored:'临时转存下载',failed:'自动修复未完成',cleaned:'下载完成并已清理'}[details.record.repair.state] || '自动修复' }}
               <template v-if="details.record.repair.message"> · {{ details.record.repair.message }}</template>
             </p>
             <p v-if="details.record.repair.cleanupError" class="pp-alert">{{ details.record.repair.cleanupError }}（将自动重试清理）</p>
@@ -450,6 +458,10 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
         </div>
         <BatchFilter v-if="!plan.failed.length && batchPlan.send.length" :selection="selection"/>
         <p v-if="batchPlan.pending.length" class="pp-alert">待核对文件已暂缓。点击对应标签确认旧任务或允许重推。</p>
+        <p v-if="sharePage && !plan.failed.length && batchPlan.send.length" class="pp-note pp-temp-note">
+          <template v-if="tempFirst"><b>临时转存：</b>已登录时先转存到你的网盘再下载（每项消耗一次转存额度，完成后自动清理）；未登录且直链可用时仍直连。</template>
+          <template v-else><b>直链优先：</b>先尝试分享直链，只有下载器报 416 才转存并重试，可能先白跑一次下载；可在设置中开启“分享文件先转存再下载”。</template>
+        </p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">
           <div v-for="f in plan.failed" :key="f.name" class="pp-row"><span class="pp-name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
@@ -465,9 +477,9 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
       </div>
       <div v-else-if="stage === 'result'" class="pp-body">
         <div class="pp-heading" role="status"><h3>提交结果</h3>
-          <span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}<template v-if="result.unsent.length"> · 未发送 {{ result.unsent.length }}</template></span>
+          <span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}<template v-if="result.unsent.length"> · 未发送 {{ result.unsent.length }}</template><template v-if="tempSubmittedCount"> · 临时转存 {{ tempSubmittedCount }}</template></span>
         </div>
-        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入下载器，实际下载进度请在下载器中查看。' }}</p>
+        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入下载器，实际下载进度请在下载器中查看。' }}<template v-if="tempSubmittedCount"> 本批有 {{ tempSubmittedCount }} 项通过临时转存下载，完成后会自动清理副本。</template></p>
         <BatchFilter v-if="retryRows.length" :selection="retrySelection" retry :checking="checking" @check="checkLinks"/>
         <div class="pp-scroll">
           <div v-for="f in retryRows" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !retrySelection.checked(f) }">

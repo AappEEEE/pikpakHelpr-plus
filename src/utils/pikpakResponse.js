@@ -25,6 +25,8 @@ export function pikpakError(status, data, action = '请求') {
 export function readResponse(status, body, method, action) {
   const ok = status >= 200 && status < 300
   let data = body
+  // 空响应也可能是成功：例如 PikPak 的批量移入回收站成功时可能返回 200/204 空正文。
+  if (ok && (data === '' || data == null) && method !== 'GET') return {}
   if (typeof data === 'string') {
     try { data = JSON.parse(data) } catch {
       if (ok) throw new Error('服务返回了无效数据')

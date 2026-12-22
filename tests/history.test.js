@@ -28,6 +28,14 @@ test('按文件 ID / GID 更新，改名后仍识别，清理 Aria2 历史保留
   assert.equal(describe({...rec,status:'active'},empty).label,'已推送')
   assert.equal(describe(rec,jobs(task('g1','paused'))).label,'已暂停')
 })
+test('临时转存记录带独立标记，不影响下载状态和操作文案', () => {
+  const restored = { ...rec, repair: { state: 'restored', ownId: 'own-a', gids: ['g1'], forGid: 'g1' } }
+  const info = describe(restored, jobs(task('g1')))
+  assert.equal(info.state, 'active')
+  assert.equal(info.label, '下载中 34%')
+  assert.equal(info.temp, true)
+  assert.equal(describe(rec, empty).temp, false)
+})
 test('只有可信来源、完整路径、大小及唯一映射都一致才认领旧 GID', () => {
   const t = task('g1')
   const find = (tasks, files=[file('a')]) => reconcile(files,empty,jobs(...tasks),conf)
