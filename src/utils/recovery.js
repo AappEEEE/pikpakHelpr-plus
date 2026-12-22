@@ -437,6 +437,11 @@ export function createRecoveryManager(dependencies) {
       if (!link) throw new Error('个人云盘响应中未找到可用直链')
     } catch (error) {
       const message = errorText(error)
+      // 每日下载额度要到固定时间才恢复，短时间重试取链不会成功；立即停止重试并回收临时副本，
+      // 避免任务虽已失败却继续保留转存文件。额度重置后由用户重新发起临时转存。
+      if (error?.dailyDownloadQuota) {
+        return beginCleanup(job, 'failed', `今日下载额度已用完（取链 ${linkAttempt}/${limits.link}）：${message}`)
+      }
       if (linkAttempt >= limits.link) {
         return beginCleanup(job, 'failed', `从个人云盘取链失败（${linkAttempt}/${limits.link}）：${message}`)
       }

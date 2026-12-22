@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRecoveryManager, RECOVERY_LIMITS, RECOVERY_PHASES } from '../src/utils/recovery.js'
+import { readResponse } from '../src/utils/pikpakResponse.js'
 
 const HOST = 'http://aria.example:6800/jsonrpc'
 const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value))
@@ -310,6 +311,30 @@ test('云盘取链最多重试三次，取链失败会清理临时目录且不�
   assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 0)
   assert.equal(h.calls.filter(call => call === 'trashOwn:folder-own').length, 1)
   assert.equal(h.calls.some(call => call.includes('share-file') && call.startsWith('trashOwn')), false)
+})
+
+test('每日下载额度耗尽是确定性失败：不空耗三次取链，立即回收本次临时目录并保留明确原因', async () => {
+  const h = setup({
+    getOwnDownloadLink() {
+      throw readResponse(400, {
+        error: 'daily_download_size_exceeded',
+        error_description: 'The daily download quota has been exceeded'
+      }, 'GET', '个人云盘取链')
+    }
+  })
+  const failed = await prepareRecoveredDownload(h, 'failed')
+  assert.equal(failed.phase, 'failed')
+  assert.equal(failed.linkAttempts, 1)
+  assert.equal(failed.repushAttempts, 0)
+  assert.equal(failed.tempRemoved, true)
+  assert.equal(failed.passCodeToken, '')
+  assert.match(failed.lastError, /今日下载额度已用完/)
+  assert.equal(h.calls.filter(call => call.startsWith('getOwnDownloadLink:')).length, 1)
+  assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 0)
+  assert.equal(h.calls.filter(call => call === 'trashOwn:folder-own').length, 1)
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+  assert.deepEqual(h.trash, [])
+  assert.equal(h.logs.some(entry => entry.message.includes('稍后重试')), false)
 })
 
 test('重推 Aria2 最多三次，三次确定失败后回收本次目录', async () => {

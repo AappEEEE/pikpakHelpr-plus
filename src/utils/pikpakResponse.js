@@ -9,8 +9,10 @@ export function pikpakError(status, data, action = '请求') {
   const description = [name, data?.error_description, error?.message].filter(Boolean).join(' ')
   const verification = /captcha|verification required/i.test(description)
   const throttled = /rate.limit|too.many.requests|too frequently/i.test(description) || status === 429
+  const dailyDownload = /daily[_ .-]?download|download[_ .-]?daily/i.test(description)
   const hint = verification ? '需要在网盘完成验证'
     : throttled ? '请求频繁，请稍后再试'
+    : dailyDownload ? '今日下载额度已用完，等每日额度重置后再试；不是网盘空间或月度流量不足'
     : /quota|daily.limit|traffic.limit/i.test(description) ? '请检查账号额度'
     : /invalid.token|token.expired|unauthenticated/i.test(description) || status === 401 ? '请刷新网盘登录状态'
     : /file.not.found|not_found/i.test(description) || status === 404 ? '文件不存在或已移动'
@@ -19,6 +21,7 @@ export function pikpakError(status, data, action = '请求') {
   const http = status >= 200 && status < 300 ? '' : 'HTTP ' + status
   const failure = new Error(['PikPak ' + action + '失败', http, hint, ...parts].filter(Boolean).join(' · '))
   failure.pauseBatch = verification || throttled
+  failure.dailyDownloadQuota = dailyDownload
   failure.status = status
   failure.uncertain = status >= 500 || status === 408
   return failure

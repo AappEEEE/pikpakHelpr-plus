@@ -6,7 +6,7 @@ import { formatBytes } from '../utils/format.js'
 import { isFolder, isVideo, scanSelection, submitBatch, mergeResult, linkInterval } from '../utils/queue.js'
 import { useHistory } from '../composables/useHistory.js'
 import { downloaderName } from '../utils/storage.js'
-import { parseSpaceQuota, parseTransferQuota } from '../utils/quota.js'
+import { parseSpaceQuota, parseTransferQuota, parseDailyQuota, formatDailyReset } from '../utils/quota.js'
 import { isSharePage } from '../utils/index.js'
 import { receiptGid } from '../utils/aria.js'
 import { RECOVERY_LIMITS, RECOVERY_PHASES } from '../utils/recovery.js'
@@ -32,7 +32,8 @@ const config = ref(service.config())
 const { status, send, sync } = useHistory(source, service, config, stage, rows, chosen, trail)
 const downloader = computed(() => downloaderName(config.value.downloader))
 const connection = ref('')
-const quota = ref({ loading: false, space: null, transfer: null, error: '', updatedAt: '' })
+const quota = ref({ loading: false, space: null, transfer: null, daily: null, error: '', updatedAt: '' })
+const quotaNow = ref(Date.now())
 const trashBusy = ref(false)
 const notice = ref('')
 const progress = ref({})
@@ -137,6 +138,16 @@ const quotaTransferPercent = computed(() => {
   if (!transfer || transfer.used == null || !transfer.limit) return null
   return Math.max(0, Math.min(100, Math.round(transfer.used / transfer.limit * 100)))
 })
+const quotaDailyPercent = computed(() => {
+  const daily = quota.value.daily
+  if (!daily || daily.used == null || !daily.limit) return null
+  return Math.max(0, Math.min(100, Math.round(daily.used / daily.limit * 100)))
+})
+const quotaDailyOver = computed(() => {
+  const daily = quota.value.daily
+  return Boolean(daily && daily.used != null && daily.limit != null && daily.limit > 0 && daily.used >= daily.limit)
+})
+const quotaDailyReset = computed(() => quota.value.daily && quota.value.daily.limit > 0 ? formatDailyReset(quotaNow.value) : '')
 
 async function check() {
   const id = ++checkId
@@ -160,9 +171,11 @@ async function refreshQuota(silent = false) {
       loading: false,
       space: parseSpaceQuota(raw.about),
       transfer: parseTransferQuota(raw.transfer),
+      daily: parseDailyQuota(raw.transfer),
       error: '',
       updatedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false })
     }
+    quotaNow.value = Date.now()
   } catch (error) {
     if (run !== quotaRun) return
     quota.value = { ...quota.value, loading: false, error: error?.message || '账号额度读取失败' }
@@ -381,7 +394,7 @@ onMounted(() => {
   modal.value.showModal()
   check()
   refreshQuota()
-  quotaTimer = setInterval(() => { if (!document.hidden) refreshQuota(true) }, 30000)
+  quotaTimer = setInterval(() => { if (!document.hidden) { quotaNow.value = Date.now(); refreshQuota(true) } }, 30000)
 })
 onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation++; checkId++; quotaRun++; clearInterval(quotaTimer) })
 </script>
@@ -448,12 +461,17 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
           <span class="pp-quota-item" title="PikPak 传输额度按自然月统计">本月传输 <b v-if="quota.transfer">{{ size(quota.transfer.used) }} / {{ size(quota.transfer.limit) }}</b><b v-else>{{ quota.loading ? '读取中…' : '—' }}</b><progress v-if="quotaTransferPercent != null" :value="quotaTransferPercent" max="100" aria-label="本月传输额度已用比例"/></span>
           <span class="pp-quota-item" title="当前网盘已用空间，不是流量">网盘空间 <b v-if="quota.space">{{ size(quota.space.used) }} / {{ size(quota.space.limit) }}</b><b v-else>{{ quota.loading ? '读取中…' : '—' }}</b></span>
           <span v-if="quota.space && quota.space.trash != null" class="pp-quota-item" title="回收站中的文件仍占用网盘空间">回收站 <b>{{ size(quota.space.trash) }}</b></span>
-          <span class="pp-quota-item pp-quota-today" title="PikPak 未提供按日下载/转存用量接口">今日 <b>接口未提供</b></span>
+          <span class="pp-quota-item pp-quota-today" :class="{ 'pp-quota-over': quotaDailyOver }" :title="quotaDailyOver ? '今日下载额度已用完：PikPak 个人云盘取链会报 daily_download_size_exceeded，等每日额度重置后再试' : 'PikPak 每日下行下载用量，不等于网盘空间或本月传输额度'">今日下载
+            <template v-if="quota.daily && quota.daily.limit === 0"><b>无每日上限</b></template>
+            <template v-else-if="quota.daily && quota.daily.limit != null"><b>{{ size(quota.daily.used) }} / {{ size(quota.daily.limit) }}</b><progress v-if="quotaDailyPercent != null" :value="quotaDailyPercent" max="100" aria-label="今日下载额度已用比例"/><em v-if="quotaDailyOver">已超限</em></template>
+            <template v-else-if="quota.daily && quota.daily.used != null"><b>已用 {{ size(quota.daily.used) }}</b></template>
+            <template v-else><b>{{ quota.loading ? '读取中…' : '—' }}</b></template>
+          </span>
           <button v-if="service.emptyTrash" class="pp-link" :disabled="trashBusy" title="用户手动操作：永久清空整个回收站，包括手动删除的文件" @click="clearTrash">{{ trashBusy ? '清空中…' : '清空回收站' }}</button>
           <button class="pp-link pp-quota-refresh" :disabled="quota.loading" @click="refreshQuota(false)">{{ quota.loading ? '刷新中' : '刷新额度' }}</button>
         </div>
         <p v-if="quota.error" class="pp-quota-error">{{ quota.error }}</p>
-        <p v-else class="pp-quota-note">传输额度为自然月口径；今日下载/转存没有可用的官方按日数据，不能由月用量推算。<template v-if="quota.updatedAt"> · {{ quota.updatedAt }} 更新</template></p>
+        <p v-else class="pp-quota-note">本月传输按自然月统计；今日下载读取账号接口的每日下行用量，超限后取链会报额度不足。<template v-if="quotaDailyReset"> {{ quotaDailyReset }}。</template><template v-if="quota.updatedAt"> · {{ quota.updatedAt }} 更新</template></p>
       </section>
       <template v-if="stage === 'pick'">
         <div class="pp-tools">

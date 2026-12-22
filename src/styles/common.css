@@ -104,7 +104,10 @@ dialog.pp-helper {
 .pp-helper .pp-quota-item { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
 .pp-helper .pp-quota-item b { color:var(--pp-text); font-weight:600; font-variant-numeric:tabular-nums; }
 .pp-helper .pp-quota-item progress { width:48px; height:5px; accent-color:var(--pp-blue); }
-.pp-helper .pp-quota-today b { color:#96621c; font-weight:550; }
+.pp-helper .pp-quota-today b { font-weight:600; }
+.pp-helper .pp-quota-today em { padding:1px 6px; border-radius:999px; color:#b42318; background:#fee4e2; font-style:normal; font-weight:600; }
+.pp-helper .pp-quota-over b, .pp-helper .pp-quota-over em { color:#b42318; }
+.pp-helper .pp-quota-over progress { accent-color:#d92d20; }
 .pp-helper .pp-quota-trash { color:#a13a24; }
 .pp-helper .pp-quota-refresh { margin-left:auto; }
 .pp-helper .pp-quota-note, .pp-helper .pp-quota-error { margin-top:4px; line-height:1.45; color:var(--pp-muted); }

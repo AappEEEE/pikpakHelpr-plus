@@ -1,5 +1,11 @@
 # PikPak 助手 Plus
 
+## v2.5.4
+
+- **显示今日下载额度**：修正“今日：接口未提供”的误报。PikPak 的 `quantity/list?type=transfer` 响应除月度传输额度外，还在 `base.download_daily` 返回每日下行下载的 `assets`（已用）与 `total_assets`（上限）；额度栏现在显示“今日下载 已用 / 上限”。达到或超过上限时标红并显示“已超限”；`total_assets: 0` 显示“无每日上限”，字段缺失则显示 `—`，不拿月度用量推算或伪造数据。
+- **每日重置提示**：每日下载额度在北京时间（UTC+8）00:00 重置，额度栏显示倒计时。`daily_download_size_exceeded` 会明确提示“今日下载额度已用完，等每日额度重置后再试”，不再与网盘空间或本月传输额度混淆。
+- **额度耗尽不空耗重试**：恢复任务从个人云盘取链遇到每日下载额度耗尽时立即停止本轮重试并回收本次临时目录，等待重置后由用户重新发起临时转存。
+
 ## v2.5.3
 
 - **修复登录态直链抓取**：不再假设响应里一定有 `medias[0].link.url`。登录与匿名分享页均从分享响应中提取有效的 HTTP(S) 直链，兼容 `file_info` 嵌套、`web_content_link`、外层 `links` 与 `download_url`；仅当字段缺失时才判定该路径没有直链，不再抛出 `Cannot read properties of undefined (reading 'url')`。

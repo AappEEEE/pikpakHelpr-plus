@@ -30,12 +30,16 @@ export function parseSpaceQuota(payload) {
   return { used, limit, trash }
 }
 
-// /vip/v1/quantity/list?type=transfer 是自然月传输额度，不提供“今日”拆分。
+function transferRoot(payload) {
+  const data = payload?.data && !Array.isArray(payload.data) ? payload.data : null
+  return payload?.quota || data?.quota || (data?.base || data?.transfer ? data : payload)
+}
+
+// /vip/v1/quantity/list?type=transfer 同时返回自然月传输量和每日下行下载量。
 // 2024-12 后：base.download 是实际用量，transfer.download.total_assets 是含加量的月度上限；
 // 旧结构（无 transfer.total_assets）回退到 base.download.total_assets 或 download.size/total。
 export function parseTransferQuota(payload) {
-  const data = payload?.data && !Array.isArray(payload.data) ? payload.data : null
-  const root = payload?.quota || data?.quota || (data?.base || data?.transfer ? data : payload)
+  const root = transferRoot(payload)
   const base = root?.base || {}
   const transfer = root?.transfer || {}
   const baseDownload = base.download || {}
@@ -51,4 +55,37 @@ export function parseTransferQuota(payload) {
   )
   if (used === null && limit === null) return null
   return { used, limit, scope: 'month' }
+}
+
+// 同一个 quantity/list 响应的 base.download_daily 才是“今日下载”：
+// assets 为今日已用，total_assets 为每日上限；total_assets === 0 表示账号没有每日上限。
+// 不能从月度 download 推算今日用量，也不能把下载额度当成网盘剩余空间。
+export function parseDailyQuota(payload) {
+  const root = transferRoot(payload)
+  const daily = root?.base?.download_daily
+  if (!daily || typeof daily !== 'object') return null
+  const used = first(daily.assets, daily.size, daily.used, daily.usage)
+  const limit = first(daily.total_assets, daily.limit, daily.total)
+  if (used === null && limit === null) return null
+  return { used, limit, scope: 'day' }
+}
+
+const DAY_MS = 86400000
+const UTC8_MS = 8 * 3600000
+
+// 每日下载额度在 UTC+8 的 00:00（北京时间/新加坡时间）重置。
+// 用绝对时间戳计算，不依赖运行脚本的电脑所在时区。
+export function dailyResetAt(now = Date.now()) {
+  const time = Number(now)
+  if (!Number.isFinite(time)) return null
+  return (Math.floor((time + UTC8_MS) / DAY_MS) + 1) * DAY_MS - UTC8_MS
+}
+
+export function formatDailyReset(now = Date.now()) {
+  const time = Number(now)
+  const resetAt = dailyResetAt(time)
+  if (resetAt === null) return ''
+  const remaining = Math.max(0, resetAt - time)
+  const countdown = remaining < 60000 ? '不到 1 分钟后重置' : `约 ${Math.ceil(remaining / 60000)} 分钟后重置`
+  return `${countdown}（北京时间 00:00）`
 }
