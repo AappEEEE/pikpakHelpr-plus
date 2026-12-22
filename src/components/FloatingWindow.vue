@@ -13,7 +13,7 @@ const props = defineProps({
 const emit = defineEmits(['download'])
 const recoveryJobs = computed(() => props.recovery?.jobs || [])
 const recoveryActive = computed(() => recoveryJobs.value.filter(job =>
-  !['done', 'failed', 'needs_review'].includes(job.phase)).length)
+  !['done', 'failed', 'abandoned', 'needs_review'].includes(job.phase)).length)
 const recoveryReview = computed(() => recoveryJobs.value.filter(job => job.phase === 'needs_review').length)
 const buttonLabel = computed(() => {
   const base = props.count ? '查看已选 ' + props.count + ' 项' : '浏览当前目录并推送到 Aria2'

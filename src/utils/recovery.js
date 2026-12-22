@@ -22,11 +22,13 @@ export const RECOVERY_PHASES = {
   cleaning: '清理临时文件',
   needs_review: '需人工核对',
   failed: '恢复失败',
+  abandoned: '已放弃',
   done: '已完成'
 }
 
 const PHASES = new Set(Object.keys(RECOVERY_PHASES))
-const TERMINAL = new Set(['needs_review', 'failed', 'done'])
+const TERMINAL = new Set(['needs_review', 'failed', 'abandoned', 'done'])
+const CANCELLABLE = new Set(['watching', 'restoring', 'repush_pending', 'downloading'])
 const isTerminal = job => TERMINAL.has(job?.phase)
 const shortId = value => String(value || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 10) || '—'
 const errorText = error => redactLog(error?.message || error || '未知错误')
@@ -73,7 +75,10 @@ export function normalizeRecoveryState(raw) {
       baselineTrashEmpty: value.baselineTrashEmpty === true ? true : value.baselineTrashEmpty === false ? false : null,
       stagedInTrash: value.stagedInTrash === true,
       cleanupAction: ['empty', 'purge'].includes(value.cleanupAction) ? value.cleanupAction : '',
-      cleanupReason: ['complete', 'failed'].includes(value.cleanupReason) ? value.cleanupReason : '',
+      cleanupReason: ['complete', 'failed', 'abandoned'].includes(value.cleanupReason) ? value.cleanupReason : '',
+      abandonRequested: value.abandonRequested === true,
+      cancelAttempted: value.cancelAttempted === true,
+      cancelWarning: typeof value.cancelWarning === 'string' ? redactLog(value.cancelWarning) : '',
       lastError: typeof value.lastError === 'string' ? redactLog(value.lastError) : '',
       nextAt: number('nextAt'),
       createdAt: number('createdAt'),
@@ -211,6 +216,9 @@ export function createRecoveryManager(dependencies) {
         stagedInTrash: false,
         cleanupAction: '',
         cleanupReason: '',
+        abandonRequested: false,
+        cancelAttempted: false,
+        cancelWarning: '',
         tempRemoved: false,
         lastError: '',
         nextAt: 0,
@@ -267,6 +275,49 @@ export function createRecoveryManager(dependencies) {
     return updated
   }
 
+  // 用户明确放弃：先尽力取消本任务在 Aria2 中的活动项，再回收已确认归属于本任务的
+  // 独立临时目录/副本。取消结果不确定时照常回收临时对象，但保留明确警告供用户核对。
+  async function runAbandon(job, config) {
+    if (!CANCELLABLE.has(job.phase)) return job
+    let warning = job.cancelWarning || ''
+    if (!job.cancelAttempted) {
+      try {
+        if (typeof api.cancelAria !== 'function') throw new Error('下载器取消接口不可用')
+        if (!config?.host) throw new Error('下载器配置不可用')
+        const result = await api.cancelAria(config, job)
+        const cancelled = Array.isArray(result?.cancelled) ? result.cancelled : []
+        warning = result && Array.isArray(result.cancelled)
+          ? redactLog(result.warning || '')
+          : '下载器未返回可核验的取消结果'
+        if (warning) {
+          recordLog(job.id, 'abandon', `未能确认停止全部关联下载：${warning}；继续回收本任务的云盘临时对象`, 'warn')
+        } else if (cancelled.length) {
+          recordLog(job.id, 'abandon', `已取消关联的下载器活动任务 ${cancelled.length} 个，并收到移除回执`, 'info')
+        } else {
+          recordLog(job.id, 'abandon', '关联的下载器任务已不在活动队列，无需额外取消', 'info')
+        }
+      } catch (error) {
+        warning = redactLog('未能取消下载器关联任务：' + errorText(error))
+        recordLog(job.id, 'abandon', warning + '；继续回收本任务的云盘临时对象', 'warn')
+      }
+      job = updateJob(job.id, { cancelAttempted: true, cancelWarning: warning, lastError: '' }) || job
+    }
+    const currentAfterPush = load().jobs.find(item => item.id === job.id)
+    if (!currentAfterPush) return job
+    job = currentAfterPush
+    if (!CANCELLABLE.has(job.phase)) return job
+    if (cleanupTargetOf(job)) return beginCleanup(job, 'abandoned')
+    const done = finish(job, 'abandoned', {
+      cleanupReason: 'abandoned', tempRemoved: true, lastError: '', nextAt: 0
+    })
+    recordLog(
+      job.id, 'abandon',
+      warning ? '已停止监控并放弃任务；' + warning : '已停止监控并放弃任务；本次未创建临时对象，无需清理云盘',
+      warning ? 'warn' : 'info'
+    )
+    return done
+  }
+
   async function beginCleanup(job, reason, detail = '') {
     const target = cleanupTargetOf(job)
     const isFolder = !!(optionalId(job.containerId) && target === optionalId(job.containerId))
@@ -283,21 +334,24 @@ export function createRecoveryManager(dependencies) {
       job.id, 'delete',
       reason === 'complete'
         ? `下载已完成，开始清理${label}（仅限本任务创建的独立对象）`
+        : reason === 'abandoned'
+          ? `用户已放弃任务，开始回收${label}（仅限本任务创建的独立对象）`
         : '恢复下载已终止：' + (detail || '下载器返回非 416 错误') + `；开始回收${label}`,
-      reason === 'complete' ? 'info' : 'warn'
+      reason === 'complete' || reason === 'abandoned' ? 'info' : 'warn'
     )
     const updated = updateJob(job.id, {
       phase: 'cleaning', cleanupReason: reason, cleanupAttempts: 0, nextAt: 0,
-      lastError: detail || job.lastError || ''
+      lastError: reason === 'abandoned' ? '' : detail || job.lastError || ''
     }) || job
     return runCleanup(updated)
   }
 
   function completeCleanup(job, target, label, mode, foreign = []) {
-    const phase = job.cleanupReason === 'complete' ? 'done' : 'failed'
+    const phase = job.cleanupReason === 'complete' ? 'done'
+      : job.cleanupReason === 'abandoned' ? 'abandoned' : 'failed'
     const result = finish(job, phase, {
       tempRemoved: true, stagedInTrash: true,
-      ...(phase === 'done' ? { lastError: '' } : {})
+      ...(phase === 'done' || phase === 'abandoned' ? { lastError: '' } : {})
     })
     const outcome = mode === 'empty'
       ? `已自动清空回收站；${label}已清除，无其它项目受影响`
@@ -305,8 +359,10 @@ export function createRecoveryManager(dependencies) {
     recordLog(job.id, 'trash', outcome, mode === 'empty' ? 'info' : 'warn')
     recordLog(
       job.id, 'delete',
-      phase === 'done' ? '临时任务清理闭环完成，下载与回收均已确认' : '临时对象已回收；恢复下载未成功，已停止自动重试',
-      phase === 'done' ? 'info' : 'warn'
+      phase === 'done' ? '临时任务清理闭环完成，下载与回收均已确认'
+        : phase === 'abandoned' ? '临时对象已回收；任务已按用户请求放弃，下载监控与自动重试已停止'
+          : '临时对象已回收；恢复下载未成功，已停止自动重试',
+      phase === 'failed' ? 'warn' : 'info'
     )
     return result
   }
@@ -422,6 +478,7 @@ export function createRecoveryManager(dependencies) {
   }
 
   async function runRepush(job, config) {
+    if (job.abandonRequested) return runAbandon(job, config)
     if (!job.ownId) return markNeedsReview(job, '缺少临时副本编号，无法从个人云盘取链')
     if ((job.repushAttempts || 0) >= limits.repush) {
       return beginCleanup(job, 'failed', `从个人云盘重推已达上限 ${limits.repush} 次，下载仍未完成`)
@@ -431,17 +488,37 @@ export function createRecoveryManager(dependencies) {
       return beginCleanup(job, 'failed', `从个人云盘取链已达上限 ${limits.link} 次`)
     }
     job = updateJob(job.id, { phase: 'repush_pending', linkAttempts: linkAttempt, nextAt: 0 }) || job
-    let link
+    let rawLink
     try {
-      link = validHttpUrl(await api.getOwnDownloadLink(job.ownId))
-      if (!link) throw new Error('个人云盘响应中未找到可用直链')
+      rawLink = await api.getOwnDownloadLink(job.ownId)
     } catch (error) {
+      const current = load().jobs.find(item => item.id === job.id)
+      if (current?.abandonRequested) return runAbandon(current, config)
+      if (!current) return job
+      job = current
       const message = errorText(error)
       // 每日下载额度要到固定时间才恢复，短时间重试取链不会成功；立即停止重试并回收临时副本，
       // 避免任务虽已失败却继续保留转存文件。额度重置后由用户重新发起临时转存。
       if (error?.dailyDownloadQuota) {
         return beginCleanup(job, 'failed', `今日下载额度已用完（取链 ${linkAttempt}/${limits.link}）：${message}`)
       }
+      if (linkAttempt >= limits.link) {
+        return beginCleanup(job, 'failed', `从个人云盘取链失败（${linkAttempt}/${limits.link}）：${message}`)
+      }
+      updateJob(job.id, { lastError: '云盘取链失败：' + message, nextAt: now() + limits.retryDelayMs })
+      recordLog(job.id, 'ownLink', `从个人云盘取链失败（${linkAttempt}/${limits.link}）：${message}；稍后重试`, 'warn')
+      return job
+    }
+    const current = load().jobs.find(item => item.id === job.id)
+    if (!current) return job
+    job = current
+    if (job.abandonRequested) return runAbandon(job, config)
+    let link
+    try {
+      link = validHttpUrl(rawLink)
+      if (!link) throw new Error('个人云盘响应中未找到可用直链')
+    } catch (error) {
+      const message = errorText(error)
       if (linkAttempt >= limits.link) {
         return beginCleanup(job, 'failed', `从个人云盘取链失败（${linkAttempt}/${limits.link}）：${message}`)
       }
@@ -468,6 +545,10 @@ export function createRecoveryManager(dependencies) {
           `重推 Aria2 未收到确定回执（${message}）；为避免重复任务及误删正在下载的临时副本，已停止自动操作`
         )
       }
+      const current = load().jobs.find(item => item.id === job.id)
+      if (current?.abandonRequested) return runAbandon(current, config)
+      if (!current) return job
+      job = current
       if (pushAttempt >= limits.repush) {
         return beginCleanup(job, 'failed', `重新推送 Aria2 失败（${pushAttempt}/${limits.repush}）：${message}`)
       }
@@ -478,8 +559,17 @@ export function createRecoveryManager(dependencies) {
       recordLog(job.id, 'push', `重新推送失败（${pushAttempt}/${limits.repush}）：${message}；稍后刷新链接重试`, 'warn')
       return job
     }
+    const currentAfterPush = load().jobs.find(item => item.id === job.id)
+    if (!currentAfterPush) return job
+    job = currentAfterPush
     if (gid === job.currentGid) {
       return markNeedsReview(job, 'Aria2 返回了与原失败任务相同的 GID，无法确认新任务已建立')
+    }
+    if (job.abandonRequested) {
+      // 回执已明确给出新 GID：先登记再取消，避免漏掉排队中的任务；不再让它开始新的恢复流程。
+      job = updateJob(job.id, { currentGid: gid, repushAttempts: pushAttempt, nextAt: 0 }) || job
+      recordLog(job.id, 'push', `重推回执已返回（新 GID=${shortId(gid)}），但用户已放弃此任务；取消关联下载后回收临时对象`, 'warn')
+      return runAbandon(job, config)
     }
     const updated = updateJob(job.id, {
       phase: 'downloading', currentGid: gid, linkAttempts: 0, missingCount: 0,
@@ -510,6 +600,10 @@ export function createRecoveryManager(dependencies) {
         if (error?.uncertain) {
           return markNeedsReview(job, `创建临时转存目录结果不确定（${message}）；未获得可核验的目录编号，已停止自动重试`)
         }
+        const current = load().jobs.find(item => item.id === job.id)
+        if (current?.abandonRequested) return runAbandon(current, config)
+        if (!current) return job
+        job = current
         if (attempt >= limits.restore) {
           return fail(job, `创建临时转存目录失败（${attempt}/${limits.restore}）：${message}；未转存任何文件`, 'restore')
         }
@@ -523,6 +617,10 @@ export function createRecoveryManager(dependencies) {
       }
       job = updateJob(job.id, { containerId }) || { ...job, containerId }
       recordLog(job.id, 'restore', `已创建并记录本次独占临时目录 ${shortId(containerId)}；后续清理只针对该目录`, 'info')
+      const created = load().jobs.find(item => item.id === job.id)
+      if (!created) return job
+      job = created
+      if (job.abandonRequested) return runAbandon(job, config)
     }
 
     let ownId
@@ -536,6 +634,10 @@ export function createRecoveryManager(dependencies) {
           `临时转存结果不确定（${message}）；已保留本次临时目录 ${shortId(job.containerId)}，为避免误删或重复转存，已停止自动重试`
         )
       }
+      const current = load().jobs.find(item => item.id === job.id)
+      if (current?.abandonRequested) return runAbandon(current, config)
+      if (!current) return job
+      job = current
       if (error?.taskFailed) {
         return beginCleanup(job, 'failed', `临时转存后台任务失败（${attempt}/${limits.restore}）：${message}`)
       }
@@ -561,6 +663,10 @@ export function createRecoveryManager(dependencies) {
       `临时转存完成；本次独占临时目录 ${shortId(job.containerId)} 内已确认新副本 ${shortId(ownId)}，原分享文件未被操作`,
       'info'
     )
+    const restored = load().jobs.find(item => item.id === job.id)
+    if (!restored) return job
+    if (restored.abandonRequested) return runAbandon(restored, config)
+    job = restored
     return runRepush(job, config)
   }
 
@@ -627,6 +733,7 @@ export function createRecoveryManager(dependencies) {
   }
 
   async function processJob(job, tasks, config) {
+    if (job.abandonRequested && CANCELLABLE.has(job.phase)) return runAbandon(job, config)
     if (job.phase === 'watching' || job.phase === 'downloading') {
       return observeTask(job, tasks.get(job.currentGid), config)
     }
@@ -660,7 +767,8 @@ export function createRecoveryManager(dependencies) {
         }
       }
     })()
-    running = task.finally(() => { running = null })
+    const guarded = task.finally(() => { if (running === guarded) running = null })
+    running = guarded
     return running
   }
 
@@ -691,6 +799,40 @@ export function createRecoveryManager(dependencies) {
     return removed
   }
 
+  // 只请求放弃一条任务。先持久化“放弃”标记，同步/显式推进正在等待的回执返回后会
+  // 重读该标记；此处再等待前一个临界区结束，避免两套流程并行写同一任务。
+  async function abandon(id) {
+    if (typeof id !== 'string' || !id) throw new Error('缺少恢复任务编号')
+    const existing = load().jobs.find(item => item.id === id)
+    if (!existing) throw new Error('恢复任务不存在，可能已被清空')
+    if (isTerminal(existing)) return existing
+    if (existing.phase === 'cleaning') {
+      throw new Error('临时文件正在回收，不能放弃此任务；请等待清理结果')
+    }
+    if (!CANCELLABLE.has(existing.phase)) {
+      throw new Error('当前恢复阶段不支持放弃，请查看进度')
+    }
+    if (!existing.abandonRequested) {
+      updateJob(id, { abandonRequested: true, nextAt: 0, lastError: '' })
+      recordLog(id, 'abandon', '用户请求放弃此任务：将取消关联的活动下载，并只回收本任务创建的临时对象', 'warn')
+    }
+    const previous = running
+    const task = (async () => {
+      if (previous) {
+        try { await previous } catch { /* 前一轮错误由其自身处理，之后重读最新状态 */ }
+      }
+      const job = load().jobs.find(item => item.id === id)
+      if (!job) throw new Error('恢复任务不存在，可能已被清空')
+      if (isTerminal(job) || !job.abandonRequested) return job
+      let config = null
+      try { config = getConfig() } catch { /* 配置不可用时仍可回收已登记的云盘临时对象 */ }
+      return runAbandon(job, config)
+    })()
+    const guarded = task.finally(() => { if (running === guarded) running = null })
+    running = guarded
+    return guarded
+  }
+
   // 供“先转存再下载”和结果页显式重试等待新 GID。所有阶段仍复用 sync 的
   // 同一状态机与上限；下载完成后的清理继续由后台 sync 负责，不在 UI 线程长等。
   async function advance(id) {
@@ -701,6 +843,9 @@ export function createRecoveryManager(dependencies) {
       if (!job) throw new Error('恢复任务不存在，可能已被清理')
       if (job.phase === 'downloading') return job
       if (isTerminal(job)) {
+        if (job.phase === 'abandoned') {
+          throw new Error(job.cancelWarning ? '任务已放弃，但下载器取消状态待核对：' + job.cancelWarning : '任务已放弃，临时对象清理已完成')
+        }
         throw new Error(job.lastError || (job.phase === 'done' ? '恢复任务已结束' : '恢复任务未成功完成'))
       }
       if ((job.nextAt || 0) > now()) await sleep(job.nextAt - now())
@@ -710,7 +855,12 @@ export function createRecoveryManager(dependencies) {
       job = load().jobs.find(item => item.id === id)
       if (!job) throw new Error('恢复任务不存在，可能已被清理')
       if (job.phase === 'downloading') return job
-      if (isTerminal(job)) throw new Error(job.lastError || '恢复任务未成功完成')
+      if (isTerminal(job)) {
+        if (job.phase === 'abandoned') {
+          throw new Error(job.cancelWarning ? '任务已放弃，但下载器取消状态待核对：' + job.cancelWarning : '任务已放弃，临时对象清理已完成')
+        }
+        throw new Error(job.lastError || '恢复任务未成功完成')
+      }
       if (job.updatedAt === beforeUpdated && job.phase === beforePhase) {
         // 读取 Aria2 失败时 sync 会静默返回；显式操作有限次等待，不无限轮询。
         await sleep(Math.min(limits.trashPollMs || 750, 1000))
@@ -719,5 +869,5 @@ export function createRecoveryManager(dependencies) {
     throw new Error('恢复任务未在限定步数内完成，已保留状态并交由后台按上限继续')
   }
 
-  return { register, sync, snapshot, advance, clearLogs, clearFinishedJobs }
+  return { register, sync, snapshot, advance, abandon, clearLogs, clearFinishedJobs }
 }

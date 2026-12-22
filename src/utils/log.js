@@ -4,6 +4,7 @@ export const LOG_LABELS = {
   ownLink: '云盘取链',
   push: '推送 Aria2',
   download: '下载监控',
+  abandon: '放弃任务',
   delete: '删除临时文件',
   trash: '清理回收站',
   error: '自动恢复'
@@ -13,7 +14,7 @@ export const LOG_LABELS = {
 export function redactLog(message) {
   return String(message ?? '')
     .replace(/https?:\/\/[^\s"'<>]+/gi, '[签名链接已隐藏]')
-    .replace(/\b(Bearer|token:)\s+\S+/gi, '$1 [已隐藏]')
+    .replace(/\b(Bearer|token)\s*(?:[:=]\s*|\s+)[^\s;；,，。]+/gi, '$1 [已隐藏]')
     .replace(/[\r\n]+/g, ' ')
     .slice(0, 600)
 }

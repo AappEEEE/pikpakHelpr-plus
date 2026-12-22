@@ -156,6 +156,27 @@ test('自动 416 恢复状态覆盖直链显示，失败快照会通知批量等
   assert.equal(info.temp,true)
 })
 
+test('用户放弃的任务显示已放弃，并保留下载器取消未确认的警告', async t => {
+  const {service,mount}=setup(t)
+  let job
+  service.recovery={jobFor:id=>id==='a'?job:null,sync:async()=>{}}
+  const api=await mount()
+  await api.send(file('a'),config)
+  job={id:'job-abandoned',source:{fileId:'a'},phase:'abandoned',originalGid:'gid-a',currentGid:'gid-a',ownId:'',containerId:'',cancelWarning:'',updatedAt:500}
+  let info=api.status(file('a'))
+  assert.equal(info.label,'已放弃')
+  assert.equal(info.state,'failed')
+  assert.equal(info.record.repair.state,'failed')
+  assert.equal(info.record.repair.abandoned,true)
+  assert.equal(info.record.repair.cleanupError,'')
+  assert.equal(info.temp,false)
+  job={...job,cancelWarning:'未能取消下载器关联任务：timeout'}
+  info=api.status(file('a'))
+  assert.equal(info.label,'已放弃 · 下载器取消待核对')
+  assert.match(info.record.repair.message,/timeout/)
+  assert.equal(info.record.gid,'gid-a')
+})
+
 test('临时转存重试失败时抛出可操作错误且不记成功，后续仍可再次重试', async t => {
   const {service,mount}=setup(t)
   let cleaned

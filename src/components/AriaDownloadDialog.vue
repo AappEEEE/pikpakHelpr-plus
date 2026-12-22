@@ -47,16 +47,18 @@ const checking = ref(false)
 const stoppingCheck = ref(false)
 const checks = ref(new Map())
 const retrying = ref(new Set())
+const abandoning = ref(new Set())
+const cancellablePhases = ['watching', 'restoring', 'repush_pending', 'downloading']
 const batch = ref({ active: false, cancel: false, index: 0, total: 0, current: '', waiting: false })
 const failedVideos = computed(() => result.value.failed.filter(isVideo))
 const recoveryJobs = computed(() => [...(service.recovery?.jobs || [])]
   .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)))
 const recoveryLogs = computed(() => [...(service.recovery?.logs || [])].reverse())
 const recoveryActive = computed(() => recoveryJobs.value.filter(job =>
-  !['done', 'failed', 'needs_review'].includes(job.phase)).length)
+  !['done', 'failed', 'abandoned', 'needs_review'].includes(job.phase)).length)
 const recoveryReview = computed(() => recoveryJobs.value.filter(job => job.phase === 'needs_review').length)
 const finishedRecovery = computed(() => recoveryJobs.value.filter(job =>
-  ['done', 'failed', 'needs_review'].includes(job.phase)))
+  ['done', 'failed', 'abandoned', 'needs_review'].includes(job.phase)))
 const recoverySummary = computed(() => {
   if (!recoveryActive.value && !recoveryReview.value) return '无进行中的恢复'
   return (recoveryActive.value ? '进行中 ' + recoveryActive.value : '') +
@@ -91,6 +93,45 @@ function clearRecoveryJobs() {
     (review ? `\n\n注意：其中 ${review} 条为“需人工核对”。清除后不再显示这些任务的临时副本编号和错误信息，请先确认已处理，或保留以便后续核对。` : '')
   if (!window.confirm(message)) return
   service.recovery.clearFinishedJobs()
+}
+const canAbandon = job => cancellablePhases.includes(job.phase)
+const isPendingPush = job => job.mode === 'restore' || (job.manualRestore === true && job.phase === 'restoring')
+async function abandonRecovery(job) {
+  if (!canAbandon(job) || abandoning.value.has(job.id) || !service.recovery?.abandon) return
+  const inProgress = isPendingPush(job)
+  const hasTemp = Boolean(job.containerId || job.ownId)
+  const detail = inProgress && !hasTemp
+    ? '当前处理尚未确认创建任何云盘临时对象。'
+    : hasTemp
+      ? '脚本将只回收本任务创建的临时目录/副本；若回收站原有其它内容或状态未知，则保护性跳过整桶清空，仅精确删除本任务对象。'
+      : '本次直链下载尚未创建临时对象，无需清理云盘。'
+  const message = '确定放弃此任务？\n\n' + (job.source?.name || '未命名任务') + '\n\n' +
+    '1. 将尽力取消此任务关联的活动 Aria2 下载；已完成的文件不会撤销。\n' +
+    '2. ' + detail + '\n' +
+    '3. 若正在排队串行临时转存，将停止处理后续项，不影响其它任务。\n' +
+    '4. 取消回执不明确时会明确提示，请到下载器核对。'
+  if (!window.confirm(message)) return
+  abandoning.value.add(job.id)
+  try {
+    const result = await service.recovery.abandon(job.id)
+    if (result.phase === 'abandoned') {
+      notice.value = result.cancelWarning
+        ? '任务已放弃，临时对象已回收；但下载器取消未确认，请查看恢复日志并核对下载器：' + result.cancelWarning
+        : '任务已放弃，临时对象已回收，关联的活动下载已停止或不在活动队列。'
+    } else if (result.phase === 'needs_review') {
+      notice.value = '任务已放弃，但临时对象清理或下载取消失败，请查看恢复日志中的编号与原因。'
+    } else if (result.phase === 'cleaning') {
+      notice.value = '任务已放弃；临时对象正在回收，请留意恢复日志中的进度。'
+    } else if (result.phase === 'done' || result.phase === 'failed') {
+      notice.value = '此任务在放弃请求到达前已结束：' + (RECOVERY_PHASES[result.phase] || result.phase)
+    } else {
+      notice.value = '已提交放弃请求，请查看恢复日志。'
+    }
+  } catch (error) {
+    notice.value = '放弃任务失败：' + (error?.message || '请稍后重试')
+  } finally {
+    abandoning.value.delete(job.id)
+  }
 }
 const reviewRows = computed(() => {
   if (!suggestions.value) return plan.value.items
@@ -314,9 +355,14 @@ async function retryWithTemp(row, { fromBatch = false } = {}) {
     notice.value = '已用临时转存重新推送：' + row.name + '。完成后会自动清理本次临时文件。'
     return true
   } catch (error) {
+    const after = status(row).record?.repair || {}
+    const abandoned = after.abandoned === true || service.recovery?.jobFor?.(row.id)?.abandonRequested === true
+    if (abandoned && batch.value.active) batch.value.cancel = true
     const failed = result.value.failed.map(f => f.id === row.id ? { ...f, reason: error?.message || '临时转存重试失败' } : f)
     result.value.failed = failed
-    notice.value = '临时转存重试失败：' + (error?.message || '请稍后重试')
+    notice.value = abandoned
+      ? '任务已放弃；已停止此任务的重试并停止后续批量转存，请查看恢复日志确认下载与清理结果。'
+      : '临时转存重试失败：' + (error?.message || '请稍后重试')
     return false
   } finally {
     retrying.value.delete(row.id)
@@ -329,6 +375,10 @@ async function waitTempCleaned(row) {
     await sync()
     const info = status(row)
     const repair = info.record?.repair || {}
+    if (repair.abandoned) {
+      notice.value = '当前任务已放弃，已停止后续批量转存；临时对象由后台按日志回收。'
+      return false
+    }
     if (repair.state === 'cleaned' || repair.cleanupDoneAt) return true
     if (repair.cleanupError) {
       notice.value = '临时副本清理未确认，已停止后续转存：' + repair.cleanupError
@@ -445,7 +495,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
             title="只清除日志记录，不取消恢复任务，也不删除网盘文件" @click="clearRecoveryLogs">清除日志</button>
           <button class="pp-link" @click="showRecovery = false">返回下载助手</button>
         </div>
-        <p class="pp-note">自动流程仅清理带本任务独立副本编号的临时文件；清理前回收站非空或状态未知时绝不整桶清空，达到重试上限即停并保留现场。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
+        <p class="pp-note">自动流程仅清理带本任务独立副本编号的临时文件；清理前回收站非空或状态未知时绝不整桶清空，达到重试上限即停并保留现场。需要停止单个问题时点该任务的“放弃任务”：只取消关联的活动下载并回收本任务临时对象，不影响其它任务。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
         <div class="pp-scroll pp-recovery-list">
           <div v-if="!recoveryJobs.length && !recoveryLogs.length" class="pp-empty">暂无自动恢复任务或日志</div>
           <template v-if="recoveryJobs.length">
@@ -459,6 +509,9 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
               <div>
                 <strong :title="job.source.name">{{ job.source.name || '分享文件' }}</strong>
                 <span class="pp-recovery-phase" :class="'pp-phase-' + job.phase">{{ RECOVERY_PHASES[job.phase] || job.phase }}</span>
+                <button v-if="canAbandon(job)" class="pp-abandon-job" :disabled="abandoning.has(job.id) || job.abandonRequested"
+                  :title="isPendingPush(job) ? '只放弃此任务：尽力取消尚未确认的推送并回收本次已创建的临时对象，不影响其它任务' : '只放弃此任务：取消关联的活动下载并回收本次临时对象，不影响其它任务'"
+                  @click="abandonRecovery(job)">{{ abandoning.has(job.id) || job.abandonRequested ? '放弃中…' : '放弃任务' }}</button>
               </div>
               <p>原 GID {{ recoveryId(job.originalGid) }}<template v-if="job.currentGid !== job.originalGid"> → 新 GID {{ recoveryId(job.currentGid) }}</template>
                 · 转存 {{ job.restoreAttempts }}/{{ RECOVERY_LIMITS.restore }}
@@ -466,6 +519,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
                 · 清理 {{ job.cleanupAttempts }}/{{ RECOVERY_LIMITS.cleanup }}</p>
               <p v-if="job.ownId">本次临时副本 {{ recoveryId(job.ownId) }}（清理范围仅限本次任务对象）</p>
               <p v-if="job.lastError" class="pp-danger">{{ job.lastError }}</p>
+              <p v-if="job.cancelWarning" class="pp-warning">{{ job.cancelWarning }}</p>
             </article>
           </template>
           <template v-if="recoveryLogs.length">

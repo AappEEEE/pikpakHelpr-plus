@@ -9,7 +9,7 @@ import {
   readHistory, saveHistory, canPersist, readRecoveryState, saveRecoveryState,
   getAriaConfig, saveAriaConfig, validateConfig, buildAria2Payload
 } from '../utils/storage.js'
-import { submitLink, fileOptions, resolveLink } from '../utils/aria.js'
+import { submitLink, fileOptions, resolveLink, cancelAriaTasks } from '../utils/aria.js'
 import { createRecoveryManager } from '../utils/recovery.js'
 import { isSharePage, getShareId, getSharePageData } from '../utils/index.js'
 
@@ -103,6 +103,11 @@ export function useAria2Connection() {
       createTempFolder(job) { return createTempFolder(job) },
       startRestore(job) { return restoreShareFile(job) },
       getOwnDownloadLink,
+      cancelAria(config, job) {
+        const gids = [job.originalGid, job.currentGid]
+          .filter(gid => typeof gid === 'string' && gid && !gid.startsWith('manual-'))
+        return cancelAriaTasks(gids, (method, args) => rpc(config, method, args), () => connection.tasks(config))
+      },
       pushRecovered(config, job, link) {
         return submitLink({ name: job.source.name, path: job.source.path }, config, link, rpc)
       },
@@ -129,6 +134,9 @@ export function useAria2Connection() {
     async advance(id) {
       try { return await recovery.advance(id) } finally { refreshRecovery() }
     },
+    async abandon(id) {
+      try { return await recovery.abandon(id) } finally { refreshRecovery() }
+    },
     clearLogs() {
       const removed = recovery.clearLogs()
       refreshRecovery()
@@ -142,7 +150,7 @@ export function useAria2Connection() {
     jobFor(fileId) {
       return recoveryState.value.jobs
         .filter(job => job.source?.fileId === fileId)
-        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0] || null
+        .sort((a, b) => ((b.createdAt || 0) - (a.createdAt || 0)) || ((b.updatedAt || 0) - (a.updatedAt || 0)))[0] || null
     }
   }
   return connection

@@ -139,6 +139,25 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
   // 把 recovery job 投影成旧界面仍在读取的 record.repair 字段。快照只用于显示，
   // 不属于恢复状态本身，也不写入历史存储。
   function withRecovery(record, job, base) {
+    if (job?.phase === 'abandoned') {
+      const prior = record?.repair || {}
+      const ownId = job.ownId || prior.ownId || ''
+      const warning = job.cancelWarning || ''
+      const repair = {
+        ...prior, ownId, state: 'failed', abandoned: true, cleanupError: '',
+        message: warning ? '任务已放弃，但下载器取消未确认：' + warning : '已放弃任务，本次临时对象已回收'
+      }
+      const effective = record
+        ? { ...record, gid: job.currentGid || record.gid, repair }
+        : record
+      const view = describe(effective, tasks.value, offline.value)
+      return {
+        ...view,
+        state: 'failed',
+        label: warning ? '已放弃 · 下载器取消待核对' : '已放弃',
+        record: effective
+      }
+    }
     if (!job || job.phase === 'watching') return base
     const prior = record?.repair || {}
     const ownId = job.ownId || prior.ownId || ''
