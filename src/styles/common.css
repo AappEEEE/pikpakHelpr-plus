@@ -298,6 +298,9 @@ dialog.pp-helper {
 .pp-helper .pp-recovery-panel > .pp-note { flex:none; }
 .pp-helper .pp-recovery-list { padding:2px 24px 24px; }
 .pp-helper .pp-recovery-list .pp-empty { min-height:130px; }
+.pp-helper .pp-recovery-subhead { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.pp-helper .pp-recovery-subhead h4 { flex:1; min-width:0; }
+.pp-helper .pp-clear-jobs { flex:none; }
 .pp-helper .pp-recovery-job {
   margin:0 0 8px; padding:11px 13px; border:1px solid var(--pp-line);
   border-radius:10px; background:#fafcff; font-size:12px; color:var(--pp-muted);

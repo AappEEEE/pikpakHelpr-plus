@@ -679,6 +679,18 @@ export function createRecoveryManager(dependencies) {
     return removed
   }
 
+  // 只清理已经停止的进度卡片。监控、转存、重推、清理中的任务仍是自动清理的唯一线索，
+  // 必须保留；需人工核对的任务也属于已停止，但界面会在删除前单独警告编号将不再显示。
+  function clearFinishedJobs() {
+    const state = load()
+    const active = state.jobs.filter(job => !isTerminal(job))
+    const removed = state.jobs.length - active.length
+    if (!removed) return 0
+    state.jobs = active
+    save(state)
+    return removed
+  }
+
   // 供“先转存再下载”和结果页显式重试等待新 GID。所有阶段仍复用 sync 的
   // 同一状态机与上限；下载完成后的清理继续由后台 sync 负责，不在 UI 线程长等。
   async function advance(id) {
@@ -707,5 +719,5 @@ export function createRecoveryManager(dependencies) {
     throw new Error('恢复任务未在限定步数内完成，已保留状态并交由后台按上限继续')
   }
 
-  return { register, sync, snapshot, advance, clearLogs }
+  return { register, sync, snapshot, advance, clearLogs, clearFinishedJobs }
 }

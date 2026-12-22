@@ -55,6 +55,8 @@ const recoveryLogs = computed(() => [...(service.recovery?.logs || [])].reverse(
 const recoveryActive = computed(() => recoveryJobs.value.filter(job =>
   !['done', 'failed', 'needs_review'].includes(job.phase)).length)
 const recoveryReview = computed(() => recoveryJobs.value.filter(job => job.phase === 'needs_review').length)
+const finishedRecovery = computed(() => recoveryJobs.value.filter(job =>
+  ['done', 'failed', 'needs_review'].includes(job.phase)))
 const recoverySummary = computed(() => {
   if (!recoveryActive.value && !recoveryReview.value) return '无进行中的恢复'
   return (recoveryActive.value ? '进行中 ' + recoveryActive.value : '') +
@@ -79,6 +81,16 @@ function clearRecoveryLogs() {
   if (!recoveryLogs.value.length || !service.recovery?.clearLogs) return
   if (!window.confirm('确定清除已记录的全部恢复日志？\n\n只清除日志，不会取消、重置或重试恢复任务，也不会删除任何云盘文件。进行中的任务之后产生的新日志仍会继续显示。')) return
   service.recovery.clearLogs()
+}
+function clearRecoveryJobs() {
+  const finished = finishedRecovery.value.length
+  if (!finished || !service.recovery?.clearFinishedJobs) return
+  const review = recoveryReview.value
+  const message = `确定清除 ${finished} 条已结束任务的恢复进度？\n\n` +
+    '只清除进度卡片，不会取消、重置或重试仍在进行中的任务，不会删除云盘文件或下载器任务，也不会清除步骤日志。' +
+    (review ? `\n\n注意：其中 ${review} 条为“需人工核对”。清除后不再显示这些任务的临时副本编号和错误信息，请先确认已处理，或保留以便后续核对。` : '')
+  if (!window.confirm(message)) return
+  service.recovery.clearFinishedJobs()
 }
 const reviewRows = computed(() => {
   if (!suggestions.value) return plan.value.items
@@ -437,7 +449,12 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
         <div class="pp-scroll pp-recovery-list">
           <div v-if="!recoveryJobs.length && !recoveryLogs.length" class="pp-empty">暂无自动恢复任务或日志</div>
           <template v-if="recoveryJobs.length">
-            <h4>任务恢复进度（新→旧）</h4>
+            <div class="pp-recovery-subhead">
+              <h4>任务恢复进度（新→旧）</h4>
+              <button class="pp-link pp-clear-jobs" :disabled="!finishedRecovery.length || !service.recovery?.clearFinishedJobs"
+                :title="finishedRecovery.length ? '只清除已结束的任务进度卡片；进行中的任务保留，不删除云盘文件或步骤日志' : '没有已结束的任务可清除；进行中的任务会保留'"
+                @click="clearRecoveryJobs">清除已结束<template v-if="finishedRecovery.length">（{{ finishedRecovery.length }}）</template></button>
+            </div>
             <article v-for="job in recoveryJobs" :key="job.id" class="pp-recovery-job">
               <div>
                 <strong :title="job.source.name">{{ job.source.name || '分享文件' }}</strong>

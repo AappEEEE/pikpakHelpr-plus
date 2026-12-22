@@ -134,6 +134,11 @@ export function useAria2Connection() {
       refreshRecovery()
       return removed
     },
+    clearFinishedJobs() {
+      const removed = recovery.clearFinishedJobs()
+      refreshRecovery()
+      return removed
+    },
     jobFor(fileId) {
       return recoveryState.value.jobs
         .filter(job => job.source?.fileId === fileId)

@@ -539,3 +539,49 @@ test('清除日志后仍在进行的恢复任务继续完成，只保留清除�
   assert.ok(newLogs.some(entry => entry.step === 'download' && entry.message.includes('下载完成')))
   assert.ok(newLogs.some(entry => entry.step === 'trash'))
 })
+
+test('清除已结束任务只移除完成的进度卡片，保留进行中的任务，同时不清除日志也不执行外部操作', async () => {
+  const h = setup({
+    startRestore: async () => { const error = new Error('转存回执丢失'); error.uncertain = true; throw error }
+  })
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'needs_review')
+  const add = (gid, id) => h.manager.register({ gid, host: HOST, shareId: 'share-many', item: { id, name: id + '.mp4' } })
+  add('gid-done', 'file-done')
+  add('gid-failed', 'file-failed')
+  add('gid-active', 'file-active')
+  h.tasks.set('gid-done', { gid: 'gid-done', status: 'complete' })
+  h.tasks.set('gid-failed', { gid: 'gid-failed', status: 'error', errorCode: '1', errorMessage: 'permission denied' })
+  h.tasks.set('gid-active', { gid: 'gid-active', status: 'active' })
+  await h.manager.sync()
+  const before = h.manager.snapshot()
+  // 快照新→旧；四种状态都须出现在待验证集合里，再确认只清掉其中三种终态。
+  assert.deepEqual(before.jobs.map(job => job.phase), ['watching', 'failed', 'done', 'needs_review'])
+  const callsBefore = h.calls.slice()
+
+  assert.equal(h.manager.clearFinishedJobs(), 3)
+  const after = h.manager.snapshot()
+  assert.deepEqual(after.jobs.map(job => job.originalGid), ['gid-active'])
+  assert.deepEqual(after.logs, before.logs)
+  assert.deepEqual(h.calls, callsBefore)
+  assert.equal(h.manager.clearFinishedJobs(), 0)
+
+  h.tasks.set('gid-active', { gid: 'gid-active', status: 'complete' })
+  await h.manager.sync()
+  assert.equal(h.current().originalGid, 'gid-active')
+  assert.equal(h.current().phase, 'done')
+})
+
+test('仍有进行中或需人工核对的任务时不会把未结束的进度当成已清理对象', async () => {
+  const h = setup()
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', status: 'active' })
+  await h.manager.sync()
+  assert.equal(h.manager.clearFinishedJobs(), 0)
+  const current = h.manager.snapshot()
+  assert.equal(current.jobs.length, 1)
+  assert.equal(current.jobs[0].phase, 'watching')
+  assert.ok(current.logs.length > 0)
+})
