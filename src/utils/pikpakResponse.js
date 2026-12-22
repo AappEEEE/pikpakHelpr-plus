@@ -19,6 +19,8 @@ export function pikpakError(status, data, action = '请求') {
   const http = status >= 200 && status < 300 ? '' : 'HTTP ' + status
   const failure = new Error(['PikPak ' + action + '失败', http, hint, ...parts].filter(Boolean).join(' · '))
   failure.pauseBatch = verification || throttled
+  failure.status = status
+  failure.uncertain = status >= 500 || status === 408
   return failure
 }
 
@@ -35,7 +37,10 @@ export function readResponse(status, body, method, action) {
   if (method === 'GET' && (!ok || data?.error || data?.error_description)) {
     throw pikpakError(status, data, action)
   }
-  if (!ok) throw new Error('请求失败 HTTP ' + status)
+  if (!ok) throw Object.assign(new Error('请求失败 HTTP ' + status), {
+    status,
+    uncertain: status >= 500 || status === 408
+  })
   if (!data || typeof data !== 'object') throw new Error('服务未返回数据')
   return data
 }

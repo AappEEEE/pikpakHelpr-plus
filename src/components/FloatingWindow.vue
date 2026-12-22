@@ -1,8 +1,9 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
-defineProps({
+const props = defineProps({
   count: { type: Number, default: 0 },
+  recovery: { type: Object, default: null },
   show: {
     type: Boolean,
     default: true
@@ -10,6 +11,16 @@ defineProps({
 })
 
 const emit = defineEmits(['download'])
+const recoveryJobs = computed(() => props.recovery?.jobs || [])
+const recoveryActive = computed(() => recoveryJobs.value.filter(job =>
+  !['done', 'failed', 'needs_review'].includes(job.phase)).length)
+const recoveryReview = computed(() => recoveryJobs.value.filter(job => job.phase === 'needs_review').length)
+const buttonLabel = computed(() => {
+  const base = props.count ? '查看已选 ' + props.count + ' 项' : '浏览当前目录并推送到 Aria2'
+  if (!recoveryActive.value && !recoveryReview.value) return base
+  return base + ' · ' + (recoveryActive.value ? '自动恢复进行中 ' + recoveryActive.value : '') +
+    (recoveryReview.value ? ' 需人工核对 ' + recoveryReview.value : '')
+})
 
 const DRAG_THRESHOLD = 6
 const position = ref(null)
@@ -49,8 +60,8 @@ const handleDownload = (event) => {
     <button
       type="button"
       class="download-button"
-      :aria-label="count ? '查看已选 ' + count + ' 项' : '浏览当前目录并推送到 Aria2'"
-      :title="count ? '查看已选 ' + count + ' 项' : '浏览当前目录并推送到 Aria2'"
+      :aria-label="buttonLabel"
+      :title="buttonLabel"
       @pointerdown.stop="startDrag"
       @pointermove="onDrag"
       @lostpointercapture="stopDrag"
@@ -61,6 +72,8 @@ const handleDownload = (event) => {
         <path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>
       </svg>
       <span v-if="count" class="pp-count">{{ count > 99 ? '99+' : count }}</span>
+      <span v-if="recoveryReview || recoveryActive" class="pp-recovery-dot" :class="{ alert: recoveryReview }"
+        aria-hidden="true">{{ recoveryReview || recoveryActive }}</span>
     </button>
   </div>
 </template>
@@ -105,6 +118,22 @@ const handleDownload = (event) => {
   border-radius: 12px;
   box-shadow: 0 1px 5px #153a7440;
 }
+.pp-recovery-dot {
+  position: absolute;
+  left: -3px;
+  bottom: -3px;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 4px;
+  display: grid;
+  place-items: center;
+  background: #fff3dd;
+  color: #935509;
+  font: 700 11px/19px system-ui;
+  border-radius: 10px;
+  box-shadow: 0 1px 5px #153a7440;
+}
+.pp-recovery-dot.alert { background: #b83623; color: white; }
 .download-button:hover {
   transform: scale(1.05);
   box-shadow: 0 6px 16px rgba(64, 158, 255, 0.4);

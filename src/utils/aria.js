@@ -1,5 +1,4 @@
 import { safePart } from './queue.js'
-import { pickDownloadLink } from './downloadLink.js'
 
 export function fileOptions(item, config) {
   const options = {}
@@ -21,27 +20,41 @@ export function fileOptions(item, config) {
 
 export async function resolveLink(id, fetchLink) {
   const info = await fetchLink(id)
-  const link = pickDownloadLink(info)
-  if (!link) throw new Error('未获取到下载链接')
+  const link = info?.web_content_link
+  if (!/^https?:\/\//i.test(link)) throw new Error('未获取到下载链接')
   return link
 }
 
-export async function submitFile(item, config, fetchLink, rpc, onFetched) {
+// useHistory 对普通直链推送保留字符串 GID 回执，对显式临时转存返回完整对象。
+// 批量提交只需要判断下载器是否真的分配了 GID，不能假设回执一定是其中一种形态。
+export function receiptGid(receipt) {
+  const gid = typeof receipt === 'string' ? receipt.trim() : String(receipt?.gid || '').trim()
+  if (!gid) throw new Error('下载器未返回任务 GID')
+  return gid
+}
+
+// 已有直链时直接提交；与 submitFile 一样区分“明确拒绝”和“未收到回执”。
+export async function submitLink(item, config, link, rpc) {
   const options = fileOptions(item, config)
-  const link = await resolveLink(item.id, async id => {
-    const info = await fetchLink(id)
-    if (onFetched) await onFetched(info)
-    return info
-  })
+  if (!/^https?:\/\//i.test(link || '')) throw new Error('未获取到下载链接')
   let response
   try {
     response = await rpc(config, 'aria2.addUri', [[link], options])
   } catch (error) {
-    throw new Error('未收到下载器回执，请到下载器确认后再重试：' + (error?.message || '连接失败'))
+    throw Object.assign(new Error('未收到下载器回执，请到下载器确认后再重试：' + (error?.message || '网络错误')), { uncertain: true })
   }
   if (response?.error) {
-    throw new Error(response.error.message === 'Unauthorized' ? 'RPC 密钥错误' : '下载器拒绝任务')
+    const message = String(response.error.message || '未知错误')
+    throw new Error(message === 'Unauthorized' ? 'RPC 密钥错误，下载器拒绝任务' : '下载器拒绝任务：' + message)
   }
-  if (typeof response?.result !== 'string' || !response.result) throw new Error('下载器未返回任务编号')
-  return response.result
+  if (typeof response?.result !== 'string' || !response.result.trim()) {
+    throw Object.assign(new Error('下载器未返回任务编号，请到下载器确认后再重试'), { uncertain: true })
+  }
+  return response.result.trim()
+}
+
+export async function submitFile(item, config, fetchLink, rpc) {
+  fileOptions(item, config)
+  const link = await resolveLink(item.id, fetchLink)
+  return submitLink(item, config, link, rpc)
 }

@@ -272,3 +272,60 @@ dialog.pp-helper {
   .pp-helper .pp-outcome .pp-retry-temp { order:3; margin-left:auto; }
   .pp-helper .pp-temp-batch { padding:9px 14px; align-items:flex-start; }
 }
+
+/* 自动恢复日志：直链监控、HTTP 416、临时转存和个人云盘重推的分步记录。 */
+.pp-helper .pp-recovery-toggle {
+  position:relative; height:32px; padding:0 10px; border-radius:9px;
+  color:#315990; background:#eff5ff; font-size:12px; font-weight:600;
+  display:inline-flex; align-items:center; gap:4px;
+}
+.pp-helper .pp-recovery-toggle:hover, .pp-helper .pp-recovery-toggle[aria-pressed=true] { background:#dfeaff; color:#1555c9; }
+.pp-helper .pp-recovery-toggle b {
+  display:grid; place-items:center; min-width:17px; height:17px; padding:0 4px;
+  border-radius:9px; color:#77470b; background:#ffe4b5; font-size:10px; line-height:17px;
+}
+.pp-helper .pp-recovery-toggle.alert b { color:white; background:#b83623; }
+.pp-helper .pp-recovery-panel { display:flex; flex-direction:column; flex:1; min-height:0; }
+.pp-helper .pp-recovery-head {
+  display:flex; align-items:center; gap:12px; flex:none; padding:16px 24px 6px;
+}
+.pp-helper .pp-recovery-head h3 { flex:none; }
+.pp-helper .pp-recovery-head span { flex:1; font-size:12px; color:var(--pp-muted); }
+.pp-helper .pp-recovery-panel > .pp-note { flex:none; }
+.pp-helper .pp-recovery-list { padding:2px 24px 24px; }
+.pp-helper .pp-recovery-list .pp-empty { min-height:130px; }
+.pp-helper .pp-recovery-job {
+  margin:0 0 8px; padding:11px 13px; border:1px solid var(--pp-line);
+  border-radius:10px; background:#fafcff; font-size:12px; color:var(--pp-muted);
+}
+.pp-helper .pp-recovery-job > div { display:flex; align-items:center; gap:9px; min-width:0; margin-bottom:5px; }
+.pp-helper .pp-recovery-job strong {
+  flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  color:var(--pp-text); font-size:13px;
+}
+.pp-helper .pp-recovery-job p { margin:2px 0 0; overflow-wrap:anywhere; }
+.pp-helper .pp-recovery-job .pp-danger { padding:0; margin-top:5px; max-width:none; text-align:left; color:#ab3923; }
+.pp-helper .pp-recovery-phase {
+  flex:none; padding:1px 7px; border-radius:6px; background:#e7efff; color:#20559f; font-weight:600; font-size:11px;
+}
+.pp-helper .pp-phase-watching, .pp-helper .pp-phase-downloading,
+.pp-helper .pp-phase-repush_pending, .pp-helper .pp-phase-restoring,
+.pp-helper .pp-phase-cleaning { background:#e7f1ff; color:#1555c9; }
+.pp-helper .pp-phase-done { background:#e3f7ee; color:#127154; }
+.pp-helper .pp-phase-failed, .pp-helper .pp-phase-needs_review { background:#ffe9e5; color:#aa321e; }
+.pp-helper .pp-recovery-log {
+  display:grid; grid-template-columns:58px 78px minmax(0,1fr); gap:8px;
+  padding:8px 0; border-bottom:1px dashed #e7edf5; font-size:12px; line-height:1.55; color:#304660;
+}
+.pp-helper .pp-recovery-log time { color:#7a8aa0; font-variant-numeric:tabular-nums; }
+.pp-helper .pp-recovery-log b { font-weight:600; color:#245b9e; }
+.pp-helper .pp-recovery-log span { min-width:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+.pp-helper .pp-recovery-log.pp-log-success b { color:#117752; }
+.pp-helper .pp-recovery-log.pp-log-warn b { color:#986015; }
+.pp-helper .pp-recovery-log.pp-log-error b { color:#af3d28; }
+@media(max-width:620px) {
+  .pp-helper .pp-recovery-head { padding:12px 14px 4px; flex-wrap:wrap; gap:6px 10px; }
+  .pp-helper .pp-recovery-head span { order:3; flex-basis:100%; }
+  .pp-helper .pp-recovery-list { padding:0 14px 18px; }
+  .pp-helper .pp-recovery-log { grid-template-columns:50px 68px minmax(0,1fr); gap:5px; }
+}

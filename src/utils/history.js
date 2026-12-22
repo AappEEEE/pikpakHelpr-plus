@@ -1,5 +1,6 @@
 import { safePart } from './queue.js'
 import { fileOptions } from './aria.js'
+import { redactLog } from './log.js'
 
 const norm = path => String(path || '').replaceAll('\\', '/').replace(/\/+$/, '')
 const sameSize = (a, b) => Number(a) > 0 && Number(a) === Number(b)
@@ -41,7 +42,8 @@ export function taskSummary(task, sources) {
   return {
     gid: task.gid, status: task.status, size: Number(task.totalLength || file?.length),
     done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: pikpak && identities.size <= 1, source,
-    errorCode: task.errorCode || '', errorMessage: task.errorMessage || ''
+    errorCode: task.errorCode == null ? '' : String(task.errorCode).slice(0, 12),
+    errorMessage: redactLog(task.errorMessage || task.error_message || '').slice(0, 400)
   }
 }
 

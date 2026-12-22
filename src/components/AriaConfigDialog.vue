@@ -4,11 +4,7 @@ import Icon from './Icon.vue'
 import { downloaders, downloaderName } from '../utils/storage.js'
 const props = defineProps({ config: Object, service: Object })
 const emit = defineEmits(['save', 'back'])
-const form = reactive({
-  ...props.config,
-  restoreFirst: props.config.restoreFirst === true,
-  autoEmptyTrash: props.config.autoEmptyTrash !== false
-})
+const form = reactive({ ...props.config })
 const reveal = ref(false)
 const notice = ref('')
 const busy = ref(false)
@@ -53,10 +49,8 @@ async function apply(save) {
       </div>
       <label>服务器下载目录<input v-model.trim="form.path" :placeholder="'留空则使用 ' + downloaderName(form.downloader) + ' 默认目录'"></label>
       <label>其他参数<input v-model.trim="form.params" placeholder="例如 split=5;max-connection-per-server=5"></label>
-      <label class="pp-check"><input v-model="form.restoreFirst" type="checkbox">分享文件先转存再下载（仅在直链不稳定时开启）</label>
-      <p class="pp-note">默认直链优先：先下载分享直链，只有下载器实际报 416 才转存临时副本并重试，不提前消耗转存额度。开启此项后，已登录时会直接转存再下载，每项消耗一次转存额度；未登录且直链可用时仍直连。下载完成后永久删除脚本创建的临时副本，不经过回收站。</p>
-      <label class="pp-check"><input v-model="form.autoEmptyTrash" type="checkbox">下载完成后自动清空 PikPak 回收站（默认开启，可关闭）</label>
-      <p class="pp-note">开启后，脚本发现尚未处理过的已完成 PikPak 任务时会清空整个回收站，包含你手动删除的文件，删除后无法恢复；关闭后，可在助手额度栏手动清空。脚本自己的临时副本始终只永久删除对应文件，不依赖此开关。</p>
+      <p class="pp-note">直链优先：登录和匿名都先从分享页取直链，不预先转存。只有下载器实际报 HTTP 416 时才转存临时副本并重试，每次恢复最多尝试 3 次；下载失败时可在结果页手动点临时转存重试。</p>
+      <p class="pp-note"><b>安全清理：</b>下载成功后仅永久删除本次转存生成的独占临时目录和文件，并校验归属；仅当回收站没有其他内容时才执行清空确认。回收站里有任何非本次临时项时会保护性跳过清空，不会误删你原有的文件。</p>
       <p v-if="form.downloader === 'mdm'" class="pp-note">MDM 设置：选项 → 远程 → aria2 RPC，勾选“响应 aria2 RPC 调用”和“允许网页使用”。默认地址为 http://127.0.0.1:6800/jsonrpc；如设置了密钥，请填到上方。网页下载器无法回传 416 任务状态，因此自动修复与清理仅对这里配置的下载器生效。</p>
       <p v-if="config.legacy" class="pp-note">保存后配置将写入此脚本的独立存储。旧版页面配置不会自动删除。</p>
       <p role="status">{{ notice }}</p>

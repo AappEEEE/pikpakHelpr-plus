@@ -1,8 +1,9 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { isFolder } from '../utils/queue.js'
 import { describe, folderStatus, historyScope, isSent, needsCheck, reconcile, recordFor, retryable } from '../utils/history.js'
-import { needsCleanup, shouldAutoRepair } from '../utils/recovery.js'
 
+// 历史记录负责把 Aria2 任务映射回云盘文件；416 恢复的细节统一由 service.recovery 管理。
+// 这里只读恢复任务快照，不再自行修复、取链或清理，因此不会出现两套清理逻辑互相覆盖。
 export function useHistory(source, service, config, stage, rows, chosen, trail) {
   const { readHistory, saveHistory, canPersist } = service.storage
   const records = shallowRef(new Map())
@@ -31,7 +32,6 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
   })
   let serial = 0, cacheRun = 0, pending, disposed = false
   const ignored = new Set()
-  const repairing = new Set()
 
   function reload() {
     if (!key.value || warning.value) return
@@ -57,93 +57,6 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     commit(result.changes)
   }
 
-  async function repairRecord(record, live, manual = false) {
-    if (!service.recover || repairing.has(record.id) || !record.gid) return false
-    if (!manual && !shouldAutoRepair(record, live)) return false
-    repairing.add(record.id)
-    if (!record.sourceKind) {
-      const kind = String(owner.value).startsWith('share:') ? 'share' : 'drive'
-      record = { ...record, sourceKind: kind, shareId: kind === 'share' ? String(owner.value).slice(6) : '' }
-    }
-    const prior = record.repair || {}
-    const repair = {
-      ...prior,
-      state: 'repairing',
-      message: '正在恢复下载链接',
-      at: Date.now(), updatedAt: Date.now(), forGid: record.gid,
-      gids: [...new Set([...(prior.gids || []), record.gid].filter(Boolean))]
-    }
-    commit(new Map([[record.id, { ...record, repair }]]))
-    try {
-      const result = await service.recover({ ...record, repair }, config.value, async patch => {
-        reload()
-        const current = records.value.get(record.id) || record
-        commit(new Map([[record.id, {
-          ...current,
-          repair: { ...current.repair, ...patch, updatedAt: Date.now() }
-        }]]))
-      })
-      reload()
-      const current = records.value.get(record.id) || record
-      const gids = [...new Set([...(current.repair?.gids || []), record.gid].filter(Boolean))]
-      commit(new Map([[record.id, {
-        ...current, gid: result.gid, status: 'accepted',
-        repair: {
-          ...current.repair, ...result, state: 'retried', forGid: result.gid,
-          message: '已重新提交，等待下载完成', at: Date.now(), updatedAt: Date.now(), gids, nextGid: ''
-        }
-      }]]))
-      return true
-    } catch (error) {
-      reload()
-      const current = records.value.get(record.id) || record
-      const gids = [...new Set([...(current.repair?.gids || []), record.gid].filter(Boolean))]
-      commit(new Map([[record.id, {
-        ...current,
-        repair: {
-          ...current.repair, state: 'failed', forGid: current.gid, gids,
-          message: error?.message || '自动修复未完成，请手动重试', uncertain: !!error?.uncertain,
-          at: Date.now(), updatedAt: Date.now()
-        }
-      }]]))
-      return false
-    } finally {
-      repairing.delete(record.id)
-    }
-  }
-
-  async function cleanRecord(record, task, stale) {
-    if (!service.cleanup || !needsCleanup(record, task)) return
-    commit(new Map([[record.id, {
-      ...record,
-      repair: { ...record.repair, cleanupTriedAt: Date.now() }
-    }]]))
-    try {
-      await service.cleanup(record, config.value)
-      if (stale()) return
-      reload()
-      const current = records.value.get(record.id) || record
-      commit(new Map([[record.id, {
-        ...current,
-        repair: {
-          ...current.repair, state: 'cleaned', cleanupDoneAt: Date.now(), cleanupError: '',
-          message: '下载完成，临时副本已永久删除，重试任务已清理', updatedAt: Date.now()
-        }
-      }]]))
-    } catch (error) {
-      if (stale()) return
-      reload()
-      const current = records.value.get(record.id) || record
-      commit(new Map([[record.id, {
-        ...current,
-        repair: {
-          ...current.repair, cleanupError: error?.message || '清理任务未确认',
-          cleanupTriedAt: Date.now(), updatedAt: Date.now()
-        }
-      }]]))
-    }
-  }
-
   function sync() {
     if (!config.value.host || disposed) return
     if (pending) return pending
@@ -152,28 +65,14 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     syncing.value = true
     pending = (async () => {
       try {
+        // App 的后台定时器也调用同一个同步入口；并发调用会复用 manager 的 running promise。
+        if (service.recovery?.sync) await service.recovery.sync()
+        if (stale()) return
         const incoming = await service.tasks(config.value, stale)
         if (stale()) return
         tasks.value = incoming
         offline.value = false
         match()
-        if (service.recover) {
-          let repaired = 0
-          for (const record of [...records.value.values()]) {
-            if (stale()) return
-            if (await repairRecord(record, tasks.value.get(record.gid))) repaired++
-          }
-          if (repaired && !stale()) {
-            const refreshed = await service.tasks(config.value, stale)
-            if (stale()) return
-            tasks.value = refreshed
-            match()
-          }
-          for (const record of [...records.value.values()]) {
-            if (stale()) return
-            await cleanRecord(record, tasks.value.get(record.gid), stale)
-          }
-        }
         syncTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
       } catch {
         if (!stale()) offline.value = true
@@ -236,10 +135,47 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     scanned.value = [...all.values()]
     match()
   }
+
+  // 把 recovery job 投影成旧界面仍在读取的 record.repair 字段。快照只用于显示，
+  // 不属于恢复状态本身，也不写入历史存储。
+  function withRecovery(record, job, base) {
+    if (!job || job.phase === 'watching') return base
+    const prior = record?.repair || {}
+    const ownId = job.ownId || prior.ownId || ''
+    const hasTemp = Boolean(ownId || job.manualRestore || job.containerId)
+    if (!hasTemp && !['restoring', 'repush_pending', 'downloading', 'cleaning', 'needs_review'].includes(job.phase)) return base
+    let repair
+    if (job.phase === 'done') {
+      repair = { ...prior, ownId, state: 'cleaned', cleanupDoneAt: job.updatedAt, cleanupError: '', message: '下载完成，本次临时文件已清理' }
+    } else if (job.phase === 'failed') {
+      repair = { ...prior, ownId, state: 'failed', cleanupError: '', message: job.lastError || '恢复下载失败' }
+    } else if (job.phase === 'needs_review') {
+      repair = { ...prior, ownId, state: 'failed', cleanupError: job.lastError || '自动恢复需要人工核对', message: job.lastError || '' }
+    } else if (job.phase === 'cleaning') {
+      repair = { ...prior, ownId, state: 'cleaning', message: '正在清理本次临时文件' }
+    } else if (job.phase === 'downloading') {
+      // 已改用个人云盘直链重推：让进度、完成和下载失败沿用正常的任务状态文案。
+      repair = { ...prior, ownId, state: 'restored', message: '已从个人云盘重新推送，等待下载完成' }
+    } else {
+      repair = { ...prior, ownId, state: 'repairing', message: '正在自动恢复下载链接' }
+    }
+    const effective = record
+      ? { ...record, gid: job.currentGid || record.gid, repair }
+      : record
+    const view = describe(effective, tasks.value, offline.value)
+    if (['restoring', 'repush_pending', 'cleaning'].includes(job.phase)) {
+      view.label = job.phase === 'cleaning' ? '正在清理临时文件' : '正在自动修复链接'
+    }
+    return { ...view, record: effective }
+  }
+
   function fileStatus(id) {
     const record = records.value.get(id)
     const possible = candidates.value.get(id)
-    if (ignored.has(id) && record?.status === 'uncertain') return describe(null, tasks.value)
+    const job = service.recovery?.jobFor?.(id) || null
+    if (ignored.has(id) && record?.status === 'uncertain') {
+      return withRecovery(record, job, describe(null, tasks.value))
+    }
     if (possible?.length && !ignored.has(id)) {
       const hint = possible.length === 1 ? describe(possible[0], tasks.value, offline.value).label : ''
       return {
@@ -248,7 +184,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
         direct: describe(record, tasks.value, offline.value).direct
       }
     }
-    return describe(record, tasks.value, offline.value)
+    return withRecovery(record, job, describe(record, tasks.value, offline.value))
   }
   const parentPending = computed(() => {
     const pending = new Set()
@@ -310,9 +246,8 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
   }
   async function send(row, destination) {
     const result = await service.send(row, destination)
-    let ownId = ''
     const gid = typeof result === 'string' ? result : result?.gid
-    ownId = typeof result === 'object' ? result?.ownId || ownId : ownId
+    const ownId = typeof result === 'object' ? result?.ownId || '' : ''
     // 先保留 RPC 回执。存储失败不会把已接收的任务误列为可重试。
     reload()
     ignored.delete(row.id)
@@ -333,13 +268,5 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     commit(new Map([[row.id, record]]))
     return { gid, ownId }
   }
-  async function retryRepair(row) {
-    reload()
-    const record = records.value.get(row?.id)
-    if (!record?.gid) return false
-    const ok = await repairRecord(record, tasks.value.get(record.gid), true)
-    if (ok && !pending) await sync()
-    return ok
-  }
-  return { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key, retryRepair }
+  return { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key }
 }

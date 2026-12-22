@@ -95,23 +95,65 @@ test('本地写入异常不把已接收的 RPC 回执计为失败项', async t =
   assert.equal(api.status(file('a')).label,'已推送')
 })
 
-test('临时转存副本编号随历史保存，下载完成后交给清理流程', async t => {
+test('显式临时转存回执随历史保存，并随恢复任务快照显示下载与清理状态', async t => {
   const {service,mount}=setup(t)
-  let cleaned
   let received
-  service.send=async (row,destination)=>{received=destination;return {gid:'gid-'+row.id,ownId:'own-'+row.id}}
-  service.recover=async()=>false
-  service.cleanup=async record=>{cleaned=record}
+  service.send=async (row,destination)=>{received=destination;return {gid:'gid-'+row.id,ownId:'own-'+row.id,mode:'temp'}}
+  let job={id:'job-1',source:{fileId:'a'},phase:'downloading',currentGid:'gid-a',ownId:'own-a',containerId:'folder-own',manualRestore:true,updatedAt:100}
+  service.recovery={jobFor:id=>id==='a'?job:null,sync:async()=>{}}
   const api=await mount()
-  assert.deepEqual(await api.send(file('a'),{...config,restoreFirst:true}),{gid:'gid-a',ownId:'own-a'})
-  assert.equal(received.restoreFirst,true)
-  assert.equal(api.status(file('a')).record.repair.ownId,'own-a')
-  assert.equal(api.status(file('a')).temp,true)
-  assert.equal(api.status(file('a')).direct,false)
+  assert.deepEqual(await api.send(file('a'),{...config,forceRestore:true}),{gid:'gid-a',ownId:'own-a'})
+  assert.equal(received.forceRestore,true)
+  // 即使页面重开、内存记录清空，恢复任务也由持久化的历史重新映射到文件。
+  api.close()
+  service.tasks=async()=>new Map([['gid-a',{gid:'gid-a',status:'active',size:100,done:40}]])
+  const reopened=await mount()
+  let info=reopened.status(file('a'))
+  assert.equal(info.record.repair.ownId,'own-a')
+  assert.equal(info.temp,true)
+  assert.equal(info.direct,false)
+  assert.equal(info.label,'下载中 40%')
+  job={...job,phase:'cleaning',updatedAt:200}
+  await reopened.sync()
+  info=reopened.status(file('a'))
+  assert.equal(info.label,'正在清理临时文件')
+  assert.equal(info.record.repair.state,'cleaning')
+  job={...job,phase:'done',updatedAt:300,tempRemoved:true}
   service.tasks=async()=>new Map([['gid-a',{gid:'gid-a',status:'complete',size:100}]])
-  await api.sync()
-  assert.equal(cleaned.repair.ownId,'own-a')
-  assert.equal(api.status(file('a')).label,'已完成')
+  await reopened.sync()
+  info=reopened.status(file('a'))
+  assert.equal(info.label,'已完成')
+  assert.equal(info.temp,true)
+  assert.equal(info.direct,false)
+  assert.equal(info.record.repair.state,'cleaned')
+  assert.equal(info.record.repair.cleanupDoneAt,300)
+})
+
+test('自动 416 恢复状态覆盖直链显示，失败快照会通知批量等待立即停止', async t => {
+  const {service,mount}=setup(t)
+  let job
+  service.recovery={jobFor:id=>id==='a'?job:null,sync:async()=>{}}
+  await mount()
+  service.send=async()=>{job={id:'job-auto',source:{fileId:'a'},phase:'restoring',currentGid:'gid-a',ownId:'',containerId:'folder-own',manualRestore:false,updatedAt:100};return {gid:'gid-a',ownId:'',mode:'direct'}}
+  const reopened=await mount()
+  await reopened.send(file('a'),config)
+  let info=reopened.status(file('a'))
+  assert.equal(info.label,'正在自动修复链接')
+  assert.equal(info.record.repair.state,'repairing')
+  assert.equal(info.temp,false)
+  job={...job,phase:'downloading',currentGid:'gid-recovered',ownId:'own-a',repushAttempts:1,updatedAt:200}
+  service.tasks=async()=>new Map([['gid-recovered',{gid:'gid-recovered',status:'active',size:100,done:25}]])
+  await reopened.sync()
+  info=reopened.status(file('a'))
+  assert.equal(info.label,'下载中 25%')
+  assert.equal(info.record.gid,'gid-recovered')
+  assert.equal(info.record.repair.ownId,'own-a')
+  assert.equal(info.temp,true)
+  assert.equal(info.direct,false)
+  job={...job,phase:'failed',tempRemoved:true,lastError:'临时转存后的下载失败',updatedAt:300}
+  info=reopened.status(file('a'))
+  assert.equal(info.record.repair.state,'failed')
+  assert.equal(info.temp,true)
 })
 
 test('临时转存重试失败时抛出可操作错误且不记成功，后续仍可再次重试', async t => {
@@ -120,9 +162,9 @@ test('临时转存重试失败时抛出可操作错误且不记成功，后续�
   let attempts=0
   service.send=async()=>{attempts++;throw new Error('临时转存失败')}
   const api=await mount()
-  await assert.rejects(api.send(file('a'),{...config,restoreFirst:true}),/临时转存失败/)
+  await assert.rejects(api.send(file('a'),{...config,forceRestore:true}),/临时转存失败/)
   assert.equal(attempts,1)
   assert.equal(api.status(file('a')).state,'new')
-  await assert.rejects(api.send(file('a'),{...config,restoreFirst:true}),/临时转存失败/)
+  await assert.rejects(api.send(file('a'),{...config,forceRestore:true}),/临时转存失败/)
   assert.equal(attempts,2)
 })

@@ -1,157 +1,477 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { effectScope, ref, shallowRef } from 'vue'
-import { useHistory } from '../src/composables/useHistory.js'
-import { describe, recordFor, taskSummary } from '../src/utils/history.js'
-import { scanSelection } from '../src/utils/queue.js'
-import {
-  dirname, needsCleanup, parseScope, rangeError, repairOptions, retryGid, shouldAutoRepair
-} from '../src/utils/recovery.js'
+import { createRecoveryManager, RECOVERY_LIMITS, RECOVERY_PHASES } from '../src/utils/recovery.js'
 
-const config = { downloader:'mdm', host:'http://localhost:6800/jsonrpc', path:'D:\\Downloads', token:'', params:'split=5' }
-const file = id => ({ kind:'drive#file', id, name:id+'.mp4', size:100, parent_id:'p' })
-const folder = { kind:'drive#folder', id:'p', name:'project' }
-const errorTask = (gid = 'g1') => taskSummary({
-  gid, status:'error', totalLength:'100', completedLength:'58', errorCode:'416',
-  errorMessage:'The remote file keeps changing (range not satisfiable)',
-  files:[{ path:'D:\\Downloads\\a.mp4', uris:[] }]
-})
+const HOST = 'http://aria.example:6800/jsonrpc'
+const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value))
 
-test('只识别 416 相关错误，并只对脚本提交的任务自动修复', () => {
-  assert.equal(rangeError(errorTask()), true)
-  assert.equal(rangeError({ errorCode: 416 }), true)
-  assert.equal(rangeError({ errorMessage: 'HTTP 416' }), true)
-  assert.equal(rangeError({ errorMessage: 'The remote file keeps changing' }), true)
-  assert.equal(rangeError({ errorCode: '1', errorMessage: 'network timeout' }), false)
-  const record = { ...recordFor(file('a'), config, 'g1', 'accepted'), sourceKind:'drive' }
-  assert.equal(shouldAutoRepair(record, errorTask()), true)
-  assert.equal(shouldAutoRepair({ ...record, origin:'sync' }, errorTask()), false)
-  assert.equal(shouldAutoRepair({ ...record, origin:'manual' }, errorTask()), false)
-  assert.equal(shouldAutoRepair({ ...record, repair:{ state:'failed', forGid:'g1' } }, errorTask()), false)
-  assert.equal(shouldAutoRepair({ ...record, repair:{ state:'repairing', updatedAt: 1000 } }, errorTask(), 2000), false)
-  assert.equal(shouldAutoRepair({ ...record, repair:{ state:'repairing', updatedAt: 1000 } }, errorTask(), 130001), true)
-})
-
-test('恢复参数保留落盘目录和参数，重试 GID 稳定且不重复', () => {
-  assert.equal(dirname('D:\\Downloads\\a.mp4'), 'D:\\Downloads')
-  assert.equal(dirname('/movies/a.mp4'), '/movies')
-  assert.equal(dirname('/a.mp4'), '/')
-  const record = { name:'a.mp4', path:'/downloads/a/b/a.mp4', dir:'/downloads/a/b' }
-  assert.deepEqual(repairOptions(record, { path:'/ignored', params:'split=5;header=x=y' }),
-    { split:'5', header:'x=y', out:'a.mp4', dir:'/downloads/a/b' })
-  assert.equal(repairOptions({ ...record, dir:undefined }, { path:'/ignored', params:'' }).dir, '/downloads/a/b')
-  const gid = retryGid('a:g1:retry')
-  assert.match(gid, /^[0-9a-f]{16}$/)
-  assert.equal(gid, retryGid('a:g1:retry'))
-  assert.notEqual(gid, retryGid('a:g2:retry'))
-})
-
-test('作用域与清理条件覆盖新记录和旧版记录', () => {
-  assert.deepEqual(parseScope({ sourceKind:'share', shareId:'s1' }), { kind:'share', shareId:'s1' })
-  assert.deepEqual(parseScope({ scope:'share:s2' }), { kind:'share', shareId:'s2' })
-  assert.deepEqual(parseScope({ scope:'drive:u1' }), { kind:'drive', shareId:'' })
-  const complete = { gid:'g2', status:'complete' }
-  const repair = { gids:['g1','g2'], ownId:'own1', state:'retried' }
-  assert.equal(needsCleanup({ repair }, complete, 1000), true)
-  assert.equal(needsCleanup({ repair }, { ...complete, status:'active' }, 1000), false)
-  assert.equal(needsCleanup({ repair:{ ...repair, state:'cleaned' } }, complete, 1000), false)
-  assert.equal(needsCleanup({ repair:{ ...repair, cleanupTriedAt: 1000 } }, complete, 2000), false)
-  assert.equal(needsCleanup({ repair }, complete, 31001), true)
-})
-
-test('自动修复 416，完成后清理临时转存与重试任务', async t => {
-  let live = new Map(), disk = new Map()
-  const recovered = [], cleaned = []
-  const service = {
-    storage: { canPersist:true, readHistory:()=>new Map(disk), saveHistory:(_key, map)=>{ disk = new Map(map) } },
-    tasks: async () => live,
-    send: async row => 'gid-' + row.id,
-    async recover(record, _config, checkpoint) {
-      recovered.push(record)
-      await checkpoint({ ownId:'own-a' })
-      live = new Map([['retry-a', { gid:'retry-a', status:'active', size:100, done:20 }]])
-      return { gid:'retry-a', ownId:'own-a' }
+function setup(options = {}) {
+  let stored
+  let clock = 1_000
+  let ids = 0
+  let pushes = 0
+  const calls = []
+  const logs = []
+  const trash = [...(options.trash || [])]
+  const tasks = new Map(options.tasks || [['gid-direct', { gid: 'gid-direct', status: 'active' }]])
+  const api = {
+    async listAriaTasks() { return new Map(tasks) },
+    async createTempFolder() {
+      calls.push('createTempFolder')
+      if (options.createFolderError) throw options.createFolderError
+      return 'folder-own'
     },
-    async cleanup(record) { cleaned.push(record) }
-  }
-  const scope = effectScope()
-  t.after(() => scope.stop())
-  const api = scope.run(() => useHistory(
-    { scope:'drive:alice', cachedChildren:async () => [] }, service, ref(config), ref('pick'),
-    shallowRef([folder]), ref([]), ref([{ id:'root' }])
-  ))
-  await api.sync()
-  const scan = await scanSelection([folder], async () => [file('a')], {}, () => {}, () => false)
-  api.remember(scan)
-  await api.send(scan.items[0], config)
-  live = new Map([['gid-a', errorTask('gid-a')]])
-  await api.sync()
-  assert.equal(recovered.length, 1)
-  assert.equal(recovered[0].sourceKind, 'drive')
-  assert.equal(recovered[0].repair.state, 'repairing')
-  const record = api.status(file('a')).record
-  assert.equal(record.repair.ownId, 'own-a')
-  assert.equal(record.gid, 'retry-a')
-  assert.equal(record.repair.state, 'retried')
-  assert.deepEqual(record.repair.gids, ['gid-a'])
-  assert.equal(record.repair.nextGid, '')
-  assert.equal(cleaned.length, 0)
-
-  live = new Map([['retry-a', { gid:'retry-a', status:'complete', size:100, done:100 }]])
-  await api.sync()
-  assert.equal(cleaned.length, 1)
-  assert.deepEqual(cleaned[0].repair.gids, ['gid-a'])
-  assert.equal(cleaned[0].repair.ownId, 'own-a')
-  assert.equal(api.status(file('a')).label, '已完成')
-  assert.equal(api.status(file('a')).record.repair.state, 'cleaned')
-  assert.equal(api.status(file('a')).record.repair.message, '下载完成，临时副本已永久删除，重试任务已清理')
-  await api.sync()
-  assert.equal(recovered.length, 1)
-  assert.equal(cleaned.length, 1)
-})
-
-test('自动修复失败不循环重提，手动重试沿用临时文件编号', async t => {
-  let live = new Map(), disk = new Map(), mode = 'hold', attempts = 0
-  const service = {
-    storage: { canPersist:true, readHistory:()=>new Map(disk), saveHistory:(_key, map)=>{ disk = new Map(map) } },
-    tasks: async () => live,
-    send: async () => 'gid-a',
-    async recover(record, _config, checkpoint) {
-      attempts++
-      await checkpoint({ ownId:'own-a' })
-      if (mode === 'fail') throw new Error('RPC 暂不可用')
-      live = new Map([['retry-a', { gid:'retry-a', status:'active', size:100, done:0 }]])
-      return { gid:'retry-a', ownId:'own-a' }
+    async startRestore(job) {
+      calls.push(`startRestore:${job.containerId}:${job.source.fileId}:anc=${job.source.ancestors.join(',')}`)
+      if (options.startRestore) return options.startRestore(job)
+      return 'copy-own'
+    },
+    async getOwnDownloadLink(id) {
+      calls.push(`getOwnDownloadLink:${id}`)
+      if (options.getOwnDownloadLink) return options.getOwnDownloadLink(id)
+      return `https://dl.example/private/${id}?token=link-secret`
+    },
+    async pushRecovered(config, job, link) {
+      const gid = `gid-restored-${++pushes}`
+      calls.push(`pushRecovered:${gid}:${job.ownId}`)
+      if (options.pushRecovered) return options.pushRecovered(gid, link, job)
+      tasks.set(gid, { gid, status: 'active' })
+      return gid
+    },
+    async listTrash() {
+      calls.push('listTrash')
+      if (options.listTrash) return options.listTrash([...trash])
+      return [...trash]
+    },
+    async trashOwn(id) {
+      calls.push(`trashOwn:${id}`)
+      if (options.trashOwn) return options.trashOwn(id, trash)
+      if (!trash.includes(id)) trash.push(id)
+      return { ids: [id] }
+    },
+    async deletePermanently(id) {
+      calls.push(`deletePermanently:${id}`)
+      if (options.deletePermanently) return options.deletePermanently(id, trash)
+      const index = trash.indexOf(id)
+      if (index >= 0) trash.splice(index, 1)
+      return { ids: [id] }
+    },
+    async emptyTrash() {
+      calls.push('emptyTrash')
+      if (options.emptyTrash) return options.emptyTrash(trash)
+      trash.splice(0)
+      return { task_id: 'empty-task' }
     }
   }
-  const scope = effectScope()
-  t.after(() => scope.stop())
-  const api = scope.run(() => useHistory(
-    { scope:'drive:alice', cachedChildren:async () => [] }, service, ref(config), ref('pick'),
-    shallowRef([folder]), ref([]), ref([{ id:'root' }])
-  ))
-  await api.sync()
-  await api.send(file('a'), config)
-  live = new Map([['gid-a', errorTask('gid-a')]])
-  mode = 'fail'
-  await api.sync()
-  assert.equal(attempts, 1)
-  assert.equal(api.status(file('a')).record.repair.state, 'failed')
-  assert.equal(api.status(file('a')).label, '下载失败 · 自动修复未完成')
-  await api.sync()
-  assert.equal(attempts, 1)
-  mode = 'ok'
-  assert.equal(await api.retryRepair(file('a')), true)
-  assert.equal(attempts, 2)
-  assert.equal(api.status(file('a')).record.gid, 'retry-a')
-  assert.equal(api.status(file('a')).record.repair.state, 'retried')
+  const manager = createRecoveryManager({
+    read: () => clone(stored),
+    write: value => { stored = clone(value) },
+    getConfig: () => ({ host: HOST }),
+    now: () => clock,
+    newId: () => `job-${++ids}`,
+    sleep: async () => {},
+    logger: { info() {}, warn() {}, error() {} },
+    sink: entry => logs.push(entry),
+    limits: { retryDelayMs: 8_000, trashPollMs: 1 },
+    api
+  })
+  return {
+    manager, api, calls, logs, tasks, trash,
+    current: () => manager.snapshot().jobs.at(-1),
+    history: () => manager.snapshot().jobs,
+    advance(ms = RECOVERY_LIMITS.retryDelayMs + 1) { clock += ms },
+    register() {
+      return manager.register({
+        gid: 'gid-direct', host: HOST, shareId: 'share-1', passCodeToken: 'pass-secret',
+        item: {
+          id: 'share-file', name: 'movie.mkv', size: 42, path: ['Movies', 'movie.mkv'],
+          parents: ['folder-a', '', 'folder-b', 'share-file']
+        }
+      })
+    }
+  }
+}
+
+const error416 = { status: 'error', errorCode: '22', errorMessage: 'HTTP response header was bad or unexpected: 416' }
+
+async function prepareRecoveredDownload(h, expectedPhase = 'downloading') {
+  const job = h.register()
+  assert.equal(job.id, 'job-1')
+  await h.manager.sync()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
+  await h.manager.sync()
+  const current = h.current()
+  assert.equal(current.phase, expectedPhase)
+  if (expectedPhase === 'downloading') assert.equal(current.currentGid, 'gid-restored-1')
+  return current
+}
+
+test('416 后创建独立目录、转存单文件、云盘取链并重推；完成后只清本次目录并清空原本为空的回收站', async () => {
+  const h = setup()
+  const job = h.register()
+  assert.equal(job.phase, 'watching')
+  assert.deepEqual(job.source.ancestors, ['folder-a', 'folder-b'])
+  await h.manager.sync()
+  assert.equal(h.calls.filter(call => !call.startsWith('listAria')).length, 0)
+
+  h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
+  await h.manager.sync()
+  const restored = h.current()
+  assert.equal(restored.phase, 'downloading')
+  assert.equal(restored.containerId, 'folder-own')
+  assert.equal(restored.ownId, 'copy-own')
+  assert.equal(restored.currentGid, 'gid-restored-1')
+  assert.equal(restored.repushAttempts, 1)
+  assert.equal(restored.restoreAttempts, 1)
+  assert.ok(h.calls.indexOf('createTempFolder') < h.calls.indexOf('startRestore:folder-own:share-file:anc=folder-a,folder-b'))
+  assert.ok(!h.calls.some(call => call.startsWith('trashOwn')), '下载未完成前不应删除临时目录')
+
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  const done = h.current()
+  assert.equal(done.phase, 'done')
+  assert.equal(done.tempRemoved, true)
+  assert.equal(done.baselineTrashEmpty, true)
+  assert.equal(done.stagedInTrash, true)
+  assert.equal(done.cleanupAction, 'empty')
+  assert.equal(done.passCodeToken, '')
+  assert.deepEqual(h.trash, [])
+  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
+  assert.equal(h.calls.filter(call => call === 'startRestore:folder-own:share-file:anc=folder-a,folder-b').length, 1)
+  assert.deepEqual(h.calls.filter(call => call === 'trashOwn:folder-own'), ['trashOwn:folder-own'])
+  assert.equal(h.calls.some(call => call.startsWith('trashOwn:share-file') || call.startsWith('deletePermanently')), false)
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+  for (const step of ['restore', 'ownLink', 'push', 'download', 'delete', 'trash']) {
+    assert.ok(h.logs.some(entry => entry.step === step), '应输出 ' + (RECOVERY_PHASES[step] || step) + ' 步骤日志')
+  }
+  assert.equal(JSON.stringify(h.logs).includes('pass-secret'), false)
+  assert.equal(JSON.stringify(h.logs).includes('link-secret'), false)
+  assert.equal(JSON.stringify(h.logs).includes('dl.example'), false)
 })
 
-test('修复状态有独立文案，旧记录仍按原状态显示', () => {
-  const tasks = new Map()
-  const base = { gid:'g1', status:'error' }
-  assert.equal(describe({ ...base, repair:{ state:'repairing' } }, tasks).label, '正在自动修复链接')
-  assert.equal(describe({ ...base, repair:{ state:'failed' } }, tasks).label, '下载失败 · 自动修复未完成')
-  assert.equal(describe({ gid:'g1', status:'complete', repair:{ cleanupError:'failed' } }, new Map([['g1', { status:'complete' }]])).label, '已完成 · 待清理任务')
-  assert.equal(describe(base, tasks).label, '下载失败')
+test('回收站原有项目时绝不整桶清空，只精确删除本次临时目录', async () => {
+  const h = setup({ trash: ['user-original-file'] })
+  await prepareRecoveredDownload(h)
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  const done = h.current()
+  assert.equal(done.phase, 'done')
+  assert.equal(done.tempRemoved, true)
+  assert.equal(done.baselineTrashEmpty, false)
+  assert.equal(done.cleanupAction, 'purge')
+  assert.deepEqual(h.trash, ['user-original-file'])
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 0)
+  assert.deepEqual(h.calls.filter(call => call === 'deletePermanently:folder-own'), ['deletePermanently:folder-own'])
+  assert.equal(h.calls.some(call => call.includes('user-original-file')), false)
+})
+
+test('回收站同时列出本次临时目录与其子副本时，仍识别为同一任务并自动清空', async () => {
+  const h = setup({
+    trashOwn(id, trash) {
+      trash.push(id, 'copy-own')
+      return { ids: [id, 'copy-own'] }
+    }
+  })
+  await prepareRecoveredDownload(h)
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  const done = h.current()
+  assert.equal(done.phase, 'done')
+  assert.equal(done.tempRemoved, true)
+  assert.equal(done.cleanupAction, 'empty')
+  assert.deepEqual(h.trash, [])
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+  assert.equal(h.calls.some(call => call.startsWith('deletePermanently')), false)
+})
+
+test('回收站有用户原文件且删除目录后残留本次子副本时，仅补删本任务对象', async () => {
+  const h = setup({
+    trash: ['user-original-file'],
+    trashOwn(id, trash) {
+      trash.push(id, 'copy-own')
+      return { ids: [id, 'copy-own'] }
+    },
+    deletePermanently(id, trash) {
+      // 模拟首次永久删除只移除了目录，云端暂时仍把子副本留在回收站。
+      const index = trash.indexOf(id)
+      if (index >= 0) trash.splice(index, 1)
+      return { ids: [id] }
+    }
+  })
+  await prepareRecoveredDownload(h)
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'cleaning')
+  assert.deepEqual(h.trash, ['user-original-file', 'copy-own'])
+  h.advance()
+  await h.manager.sync()
+  const done = h.current()
+  assert.equal(done.phase, 'done')
+  assert.equal(done.tempRemoved, true)
+  assert.equal(done.cleanupAction, 'purge')
+  assert.deepEqual(h.trash, ['user-original-file'])
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 0)
+  assert.deepEqual(
+    h.calls.filter(call => call.startsWith('deletePermanently')),
+    ['deletePermanently:folder-own', 'deletePermanently:copy-own']
+  )
+})
+
+test('非 416 的 Aria2 错误不转存、不触碰云盘', async () => {
+  const h = setup()
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', status: 'error', errorCode: '22', errorMessage: 'HTTP 403 Forbidden' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'failed')
+  assert.equal(h.calls.filter(call => !call.startsWith('listTrash')).length, 0)
+  assert.equal(h.trash.length, 0)
+  assert.equal(h.current().passCodeToken, '')
+})
+
+test('转存持续失败时受恢复重试上限约束，最终回收本次目录并失败退出', async () => {
+  let attempts = 0
+  const h = setup({
+    startRestore() {
+      attempts++
+      throw new Error('rate limited')
+    }
+  })
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'restoring')
+  assert.equal(h.current().restoreAttempts, 1)
+  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
+  while (h.current().phase === 'restoring') {
+    h.advance()
+    await h.manager.sync()
+  }
+  const failed = h.current()
+  assert.equal(attempts, RECOVERY_LIMITS.restore)
+  assert.equal(failed.phase, 'failed')
+  assert.equal(failed.tempRemoved, true)
+  assert.equal(failed.restoreAttempts, RECOVERY_LIMITS.restore)
+  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1, '重试复用同一个独占目录')
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+  assert.equal(h.trash.length, 0)
+  await h.manager.sync()
+  await h.manager.sync()
+  assert.equal(attempts, RECOVERY_LIMITS.restore, '终态后不再重试')
+})
+
+test('恢复任务结果不确定时停止自动操作，保留目录编号且不误删', async () => {
+  const h = setup({
+    startRestore() { throw Object.assign(new Error('gateway timeout'), { uncertain: true }) }
+  })
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
+  await h.manager.sync()
+  const review = h.current()
+  assert.equal(review.phase, 'needs_review')
+  assert.equal(review.containerId, 'folder-own')
+  assert.match(review.lastError, /结果不确定/)
+  assert.equal(h.calls.some(call => call.startsWith('trashOwn') || call.startsWith('deletePermanently') || call === 'emptyTrash'), false)
+  h.advance(60_000)
+  await h.manager.sync()
+  assert.equal(h.calls.filter(call => call.startsWith('startRestore')).length, 1)
+})
+
+test('后台转存任务明确进入 PHASE_TYPE_ERROR 时回收空目录并失败，不无限循环', async () => {
+  const h = setup({
+    startRestore() { throw Object.assign(new Error('后台任务失败（PHASE_TYPE_ERROR：quota）'), { taskFailed: true }) }
+  })
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'failed')
+  assert.equal(h.current().tempRemoved, true)
+  assert.equal(h.calls.filter(call => call === 'startRestore:folder-own:share-file:anc=folder-a,folder-b').length, 1)
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+})
+
+test('云盘取链最多重试三次，取链失败会清理临时目录且不影响原文件', async () => {
+  let calls = 0
+  const h = setup({
+    getOwnDownloadLink() {
+      calls++
+      throw new Error('temporarily unavailable')
+    }
+  })
+  await prepareRecoveredDownload(h, 'repush_pending')
+  assert.equal(h.current().phase, 'repush_pending')
+  assert.equal(h.current().linkAttempts, 1)
+  for (let i = 0; i < RECOVERY_LIMITS.link - 1; i++) {
+    h.advance()
+    await h.manager.sync()
+  }
+  assert.equal(calls, RECOVERY_LIMITS.link)
+  assert.equal(h.current().phase, 'failed')
+  assert.equal(h.current().tempRemoved, true)
+  assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 0)
+  assert.equal(h.calls.filter(call => call === 'trashOwn:folder-own').length, 1)
+  assert.equal(h.calls.some(call => call.includes('share-file') && call.startsWith('trashOwn')), false)
+})
+
+test('重推 Aria2 最多三次，三次确定失败后回收本次目录', async () => {
+  let pushes = 0
+  const h = setup({
+    pushRecovered() {
+      pushes++
+      throw new Error('RPC 请求失败')
+    }
+  })
+  await prepareRecoveredDownload(h, 'repush_pending')
+  assert.equal(h.current().phase, 'repush_pending')
+  assert.equal(h.current().repushAttempts, 1)
+  h.advance()
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'repush_pending')
+  assert.equal(h.current().repushAttempts, 2)
+  h.advance()
+  await h.manager.sync()
+  assert.equal(pushes, RECOVERY_LIMITS.repush)
+  assert.equal(h.current().phase, 'failed')
+  assert.equal(h.current().tempRemoved, true)
+  assert.equal(h.calls.filter(call => call === 'getOwnDownloadLink:copy-own').length, 3)
+})
+
+test('重推回执不明确时保留临时副本供核对，不执行清理', async () => {
+  const h = setup({
+    pushRecovered() { throw Object.assign(new Error('RPC timeout'), { uncertain: true }) }
+  })
+  await prepareRecoveredDownload(h, 'needs_review')
+  assert.equal(h.current().phase, 'needs_review')
+  assert.equal(h.current().ownId, 'copy-own')
+  assert.equal(h.calls.some(call => call.startsWith('trashOwn') || call === 'emptyTrash'), false)
+})
+
+test('重推任务再次 416 时刷新个人云盘直链并使用新 GID，不重复转存', async () => {
+  const h = setup()
+  await prepareRecoveredDownload(h)
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', ...error416 })
+  await h.manager.sync()
+  const job = h.current()
+  assert.equal(job.phase, 'downloading')
+  assert.equal(job.currentGid, 'gid-restored-2')
+  assert.equal(job.repushAttempts, 2)
+  assert.equal(job.linkAttempts, 0)
+  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
+  assert.equal(h.calls.filter(call => call === 'startRestore:folder-own:share-file:anc=folder-a,folder-b').length, 1)
+  assert.equal(h.calls.filter(call => call.startsWith('getOwnDownloadLink')).length, 2)
+  assert.equal(h.calls.some(call => call.startsWith('trashOwn') || call === 'emptyTrash'), false)
+})
+
+test('恢复任务连续丢失达到上限时保留现场并转人工核对', async () => {
+  const h = setup()
+  await prepareRecoveredDownload(h)
+  h.tasks.delete('gid-restored-1')
+  for (let i = 0; i < RECOVERY_LIMITS.missing; i++) await h.manager.sync()
+  const job = h.current()
+  assert.equal(job.phase, 'needs_review')
+  assert.equal(job.missingCount, RECOVERY_LIMITS.missing)
+  assert.equal(job.containerId, 'folder-own')
+  assert.equal(h.calls.some(call => call.startsWith('trashOwn') || call === 'emptyTrash'), false)
+})
+
+test('清空回收站响应丢失后用暂存态核对，不重复删除或重建', async () => {
+  const h = setup()
+  await prepareRecoveredDownload(h)
+  const baseEmptyTrash = h.api.emptyTrash
+  let emptyCalls = 0
+  h.api.emptyTrash = async () => {
+    emptyCalls++
+    await baseEmptyTrash()
+    throw new Error('response timeout')
+  }
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'cleaning')
+  assert.equal(h.current().stagedInTrash, true)
+  assert.equal(h.current().cleanupAction, 'empty')
+  assert.equal(h.trash.length, 0)
+  h.advance()
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'done')
+  assert.equal(h.current().tempRemoved, true)
+  assert.equal(emptyCalls, 1)
+  assert.equal(h.calls.filter(call => call === 'trashOwn:folder-own').length, 1)
+})
+
+test('清理连续失败最多三次，之后转人工核对而不循环', async () => {
+  const h = setup({
+    emptyTrash() { throw new Error('server error') }
+  })
+  await prepareRecoveredDownload(h)
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'cleaning')
+  assert.equal(h.current().cleanupAttempts, 1)
+  for (let i = 1; i < RECOVERY_LIMITS.cleanup; i++) {
+    h.advance()
+    await h.manager.sync()
+  }
+  const job = h.current()
+  assert.equal(job.phase, 'needs_review')
+  assert.equal(job.cleanupAttempts, RECOVERY_LIMITS.cleanup)
+  assert.equal(job.tempRemoved, false)
+  assert.match(job.lastError, /清理步骤已连续失败 3\/3/)
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, RECOVERY_LIMITS.cleanup)
+  assert.deepEqual(h.trash, ['folder-own'])
+  h.advance(60_000)
+  await h.manager.sync()
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, RECOVERY_LIMITS.cleanup)
+})
+
+test('清理前回收站暂时不可读时禁用整桶清空，恢复后只精确删除本次对象', async () => {
+  const h = setup()
+  await prepareRecoveredDownload(h)
+  const baseListTrash = h.api.listTrash
+  let failOnce = true
+  h.api.listTrash = async () => {
+    if (failOnce) { failOnce = false; throw new Error('temporary list failure') }
+    return baseListTrash()
+  }
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'cleaning')
+  assert.equal(h.current().baselineTrashEmpty, false)
+  h.advance()
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'done')
+  assert.equal(h.current().cleanupAction, 'purge')
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 0)
+  assert.deepEqual(h.calls.filter(call => call.startsWith('deletePermanently')), ['deletePermanently:folder-own'])
+  assert.deepEqual(h.trash, [])
+})
+
+test('重推任务下载失败同样触发本次临时目录清理，且不会误删用户其它文件', async () => {
+  const h = setup({ trash: ['user-keep'] })
+  await prepareRecoveredDownload(h)
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'error', errorCode: '1', errorMessage: 'disk full' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'failed')
+  assert.equal(h.current().tempRemoved, true)
+  assert.equal(h.current().cleanupReason, 'failed')
+  assert.deepEqual(h.trash, ['user-keep'])
+  assert.equal(h.calls.some(call => call.includes('user-keep')), false)
+})
+
+test('个人云盘直链任务下载完成后，首次直链成功任务无需清理也不产生云盘写操作', async () => {
+  const direct = setup()
+  direct.register()
+  direct.tasks.set('gid-direct', { gid: 'gid-direct', status: 'complete' })
+  await direct.manager.sync()
+  assert.equal(direct.current().phase, 'done')
+  assert.equal(direct.current().tempRemoved, true)
+  assert.equal(direct.calls.some(call => /createTempFolder|startRestore|trashOwn|emptyTrash|listTrash|deletePermanently/.test(call)), false)
+
+  const recovered = setup()
+  await prepareRecoveredDownload(recovered)
+  recovered.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await recovered.manager.sync()
+  const done = recovered.current()
+  assert.equal(done.phase, 'done')
+  assert.equal(done.tempRemoved, true)
+  assert.equal(done.cleanupReason, 'complete')
+  assert.equal(recovered.trash.length, 0)
 })

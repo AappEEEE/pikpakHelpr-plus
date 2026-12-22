@@ -8,6 +8,9 @@ import { useHistory } from '../composables/useHistory.js'
 import { downloaderName } from '../utils/storage.js'
 import { parseSpaceQuota, parseTransferQuota } from '../utils/quota.js'
 import { isSharePage } from '../utils/index.js'
+import { receiptGid } from '../utils/aria.js'
+import { RECOVERY_LIMITS, RECOVERY_PHASES } from '../utils/recovery.js'
+import { LOG_LABELS } from '../utils/log.js'
 import { useBatchSelection } from '../composables/useBatchSelection.js'
 import BatchFilter from './BatchFilter.vue'
 import Icon from './Icon.vue'
@@ -23,13 +26,14 @@ const modal = ref()
 const list = ref()
 const stage = ref('pick')
 const settings = ref(false)
+const showRecovery = ref(false)
 const config = ref(service.config())
 // 历史只用于后台 416 修复、清理临时副本，以及串行转存时等待空间释放，不再作为界面推送门槛。
 const { status, send, sync } = useHistory(source, service, config, stage, rows, chosen, trail)
 const downloader = computed(() => downloaderName(config.value.downloader))
-const trashBusy = ref(false)
 const connection = ref('')
 const quota = ref({ loading: false, space: null, transfer: null, error: '', updatedAt: '' })
+const trashBusy = ref(false)
 const notice = ref('')
 const progress = ref({})
 const plan = ref({ items: [], failed: [], skipped: 0 })
@@ -44,6 +48,19 @@ const checks = ref(new Map())
 const retrying = ref(new Set())
 const batch = ref({ active: false, cancel: false, index: 0, total: 0, current: '', waiting: false })
 const failedVideos = computed(() => result.value.failed.filter(isVideo))
+const recoveryJobs = computed(() => [...(service.recovery?.jobs || [])]
+  .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)))
+const recoveryLogs = computed(() => [...(service.recovery?.logs || [])].reverse())
+const recoveryActive = computed(() => recoveryJobs.value.filter(job =>
+  !['done', 'failed', 'needs_review'].includes(job.phase)).length)
+const recoveryReview = computed(() => recoveryJobs.value.filter(job => job.phase === 'needs_review').length)
+const recoverySummary = computed(() => {
+  if (!recoveryActive.value && !recoveryReview.value) return '无进行中的恢复'
+  return (recoveryActive.value ? '进行中 ' + recoveryActive.value : '') +
+    (recoveryReview.value ? (recoveryActive.value ? ' · ' : '') + '待核对 ' + recoveryReview.value : '')
+})
+const recoveryTime = value => value ? new Date(value).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
+const recoveryId = value => String(value || '—').slice(0, 8)
 const retryRows = computed(() => [...result.value.unsent, ...result.value.failed])
 const smart = ref(false)
 const onlyPicked = ref(false)
@@ -67,7 +84,6 @@ const reviewRows = computed(() => {
   }
   return first.concat(rest)
 })
-const tempFirst = computed(() => config.value.restoreFirst === true && sharePage)
 const tempSubmittedCount = computed(() => result.value.succeeded.filter(f => f.temp).length)
 const directSubmittedCount = computed(() => result.value.succeeded.filter(f => !f.temp).length)
 const outcomes = computed(() => [...result.value.succeeded, ...result.value.failed])
@@ -153,14 +169,14 @@ async function refreshQuota(silent = false) {
   }
 }
 async function clearTrash() {
-  if (trashBusy.value || !service.emptyTrash) return
-  if (!window.confirm('将永久删除 PikPak 回收站中的全部文件（包括你手动删除的文件），且无法恢复。确定继续？')) return
+  if (trashBusy.value) return
+  if (!window.confirm('这会永久清空整个 PikPak 回收站，包括你手动删除的文件，且无法恢复。自动清理只处理本任务的临时文件，不需要点这里。确定继续？')) return
   trashBusy.value = true
-  notice.value = '正在清空回收站…'
+  notice.value = ''
   try {
     await service.emptyTrash()
+    notice.value = '已清空回收站'
     await refreshQuota(true)
-    notice.value = 'PikPak 回收站已清空'
   } catch (error) {
     notice.value = '清空回收站失败：' + (error?.message || '请稍后重试')
   } finally {
@@ -230,7 +246,8 @@ async function sendBatch(batch, destination, retry) {
   submitted.value = [...new Set([...submitted.value, ...batch.map(f => f.id)])]
   const done = await submitBatch(batch, async item => {
     const receipt = await send(item, destination)
-    return receipt.gid
+    // useHistory 对普通直链返回 GID 字符串，对显式临时转存返回回执对象。
+    return receiptGid(receipt)
   }, step => { progress.value = { ...step, count: batch.length } },
   { stopped: () => stopping.value || source.route !== location.pathname })
   // 成功项带上下载方式，便于结果页明确显示直链或临时转存。
@@ -247,14 +264,14 @@ async function sendBatch(batch, destination, retry) {
   stage.value = 'result'
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-// 临时转存强制 restoreFirst，不依赖初始设置，也不改全局配置。
+// 只有用户在结果页明确重试时才强制转存；普通推送始终直链优先，也不修改全局配置。
 async function retryWithTemp(row, { fromBatch = false } = {}) {
   if (retrying.value.has(row.id) || retrying.value.size || stage.value === 'sending' || (!fromBatch && batch.value.active)) return false
   if (!sharePage || !config.value.host) { notice.value = '临时转存重试仅适用于分享页并需先配置下载器'; return false }
   retrying.value.add(row.id)
   notice.value = '正在转存临时副本并重新提交：' + row.name
   try {
-    const destination = { ...config.value, restoreFirst: true }
+    const destination = { ...config.value, forceRestore: true }
     const receipt = await send(row, destination)
     const attempt = { status: 'sending', failed: result.value.failed.filter(f => f.id !== row.id), succeeded: [...result.value.succeeded] }
     result.value = { ...result.value, ...attempt }
@@ -264,7 +281,7 @@ async function retryWithTemp(row, { fromBatch = false } = {}) {
     result.value.succeeded.push({ ...clean, gid: receipt.gid, temp: Boolean(record?.repair?.ownId) })
     result.value.accepted = result.value.succeeded.length
     result.value.unsent = result.value.unsent.filter(f => f.id !== row.id)
-    notice.value = '已用临时转存重新推送：' + row.name + '。完成后会自动永久删除临时副本。'
+    notice.value = '已用临时转存重新推送：' + row.name + '。完成后会自动清理本次临时文件。'
     return true
   } catch (error) {
     const failed = result.value.failed.map(f => f.id === row.id ? { ...f, reason: error?.message || '临时转存重试失败' } : f)
@@ -287,8 +304,12 @@ async function waitTempCleaned(row) {
       notice.value = '临时副本清理未确认，已停止后续转存：' + repair.cleanupError
       return false
     }
+    if (repair.state === 'failed') {
+      notice.value = '临时转存后的下载或恢复失败，已停止后续转存；本次临时文件由后台定向回收，请查看恢复日志后再继续。'
+      return false
+    }
     if (info.state === 'error') {
-      notice.value = '临时转存后的下载失败，已停止后续转存。已转存的临时副本仍保留，可在网盘处理后再继续。'
+      notice.value = '临时转存后的下载失败，已停止后续转存；临时文件由后台定向回收，请查看恢复日志后再继续。'
       return false
     }
     await sleep(2000)
@@ -380,9 +401,47 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
         <span class="pp-brand"><Icon name="cloud" :size="23"/></span>
         <h2 tabindex="-1">推送到 {{ downloader }}</h2>
         <button class="pp-state" :class="{ ready: connection === '已连接' }" :disabled="checking || stage === 'sending'" title="重新测试连接" @click="check"><i/>{{ connection }}</button>
+        <button class="pp-recovery-toggle" :class="{ alert: recoveryReview }" :aria-pressed="showRecovery"
+          :aria-label="'自动恢复日志，' + recoverySummary" :title="'自动恢复日志 · ' + recoverySummary"
+          @click="showRecovery = !showRecovery">日志<b v-if="recoveryReview || recoveryActive">{{ recoveryReview || recoveryActive }}</b></button>
         <button class="pp-icon" :aria-label="downloader + ' 设置'" :title="downloader + ' 设置'" :disabled="checking || stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings"/></button>
         <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="checking || stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
       </header>
+      <aside v-if="showRecovery" class="pp-recovery-panel" aria-label="416 自动恢复步骤日志">
+        <div class="pp-recovery-head">
+          <h3>416 自动恢复 · 步骤日志</h3>
+          <span>{{ recoverySummary }}</span>
+          <button class="pp-link" @click="showRecovery = false">返回下载助手</button>
+        </div>
+        <p class="pp-note">自动流程仅清理带本任务独立副本编号的临时文件；清理前回收站非空或状态未知时绝不整桶清空，达到重试上限即停并保留现场。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
+        <div class="pp-scroll pp-recovery-list">
+          <div v-if="!recoveryJobs.length && !recoveryLogs.length" class="pp-empty">暂无自动恢复任务或日志</div>
+          <template v-if="recoveryJobs.length">
+            <h4>任务恢复进度（新→旧）</h4>
+            <article v-for="job in recoveryJobs" :key="job.id" class="pp-recovery-job">
+              <div>
+                <strong :title="job.source.name">{{ job.source.name || '分享文件' }}</strong>
+                <span class="pp-recovery-phase" :class="'pp-phase-' + job.phase">{{ RECOVERY_PHASES[job.phase] || job.phase }}</span>
+              </div>
+              <p>原 GID {{ recoveryId(job.originalGid) }}<template v-if="job.currentGid !== job.originalGid"> → 新 GID {{ recoveryId(job.currentGid) }}</template>
+                · 转存 {{ job.restoreAttempts }}/{{ RECOVERY_LIMITS.restore }}
+                · 重推 {{ job.repushAttempts }}/{{ RECOVERY_LIMITS.repush }}
+                · 清理 {{ job.cleanupAttempts }}/{{ RECOVERY_LIMITS.cleanup }}</p>
+              <p v-if="job.ownId">本次临时副本 {{ recoveryId(job.ownId) }}（清理范围仅限本次任务对象）</p>
+              <p v-if="job.lastError" class="pp-danger">{{ job.lastError }}</p>
+            </article>
+          </template>
+          <template v-if="recoveryLogs.length">
+            <h4>最近日志（新→旧）</h4>
+            <div v-for="(entry, index) in recoveryLogs" :key="entry.at + '-' + index" class="pp-recovery-log" :class="'pp-log-' + entry.level">
+              <time>{{ recoveryTime(entry.at) }}</time>
+              <b>{{ LOG_LABELS[entry.step] || entry.step }}</b>
+              <span>{{ entry.message }}</span>
+            </div>
+          </template>
+        </div>
+      </aside>
+      <template v-else>
       <section v-if="stage === 'pick'" class="pp-quota" aria-label="PikPak 账号额度">
         <div class="pp-quota-row">
           <span class="pp-quota-title">账号额度</span>
@@ -390,7 +449,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
           <span class="pp-quota-item" title="当前网盘已用空间，不是流量">网盘空间 <b v-if="quota.space">{{ size(quota.space.used) }} / {{ size(quota.space.limit) }}</b><b v-else>{{ quota.loading ? '读取中…' : '—' }}</b></span>
           <span v-if="quota.space && quota.space.trash != null" class="pp-quota-item" title="回收站中的文件仍占用网盘空间">回收站 <b>{{ size(quota.space.trash) }}</b></span>
           <span class="pp-quota-item pp-quota-today" title="PikPak 未提供按日下载/转存用量接口">今日 <b>接口未提供</b></span>
-          <button v-if="quota.space && quota.space.trash != null && service.emptyTrash" class="pp-link pp-quota-trash" :disabled="trashBusy || quota.loading" title="永久删除回收站中的全部文件" @click="clearTrash">{{ trashBusy ? '清空中…' : '清空回收站' }}</button>
+          <button v-if="service.emptyTrash" class="pp-link" :disabled="trashBusy" title="用户手动操作：永久清空整个回收站，包括手动删除的文件" @click="clearTrash">{{ trashBusy ? '清空中…' : '清空回收站' }}</button>
           <button class="pp-link pp-quota-refresh" :disabled="quota.loading" @click="refreshQuota(false)">{{ quota.loading ? '刷新中' : '刷新额度' }}</button>
         </div>
         <p v-if="quota.error" class="pp-quota-error">{{ quota.error }}</p>
@@ -442,7 +501,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
         <div v-if="!plan.failed.length" class="pp-options pp-review"><span>共 {{ plan.items.length }} 个文件 · 已选 {{ selection.items.length }} 个<template v-if="selection.items.length < plan.items.length"> · 取消勾选 {{ plan.items.length - selection.items.length }} 个</template></span></div>
         <div v-if="suggestions && plan.items.length" class="pp-smart-info"><strong><Icon name="sparkle" :size="16"/>智能选片</strong><span title="排除非视频、疑似推广和小于 100 MB 的文件，再按同目录大小与分集、分段名称判断">{{ selection.bulk.length ? '按目录推荐 ' + selection.bulk.length + ' 个视频，可手动改选' : '没有推荐项，可手动勾选' }}</span><button class="pp-link" :aria-pressed="onlyPicked" @click="onlyPicked = !onlyPicked">{{ onlyPicked ? '显示全部' : '只看已选' }} ({{ onlyPicked ? plan.items.length : selection.items.length }})</button></div>
         <BatchFilter v-if="!plan.failed.length && plan.items.length" :selection="selection"/>
-        <p v-if="sharePage && !plan.failed.length && plan.items.length" class="pp-note pp-temp-note"><template v-if="tempFirst"><b>临时转存：</b>已登录时先转存到你的网盘再下载（每项消耗一次转存额度，完成后永久删除临时副本）；未登录且直链可用时仍直连。</template><template v-else><b>直链优先：</b>先尝试分享直链；推送失败的视频可在结果页点“用临时转存重试”。</template></p>
+        <p v-if="sharePage && !plan.failed.length && plan.items.length" class="pp-note pp-temp-note"><b>直链优先：</b>登录和匿名都先抓取分享直链，不预先转存。仅当 Aria2 报 HTTP 416 时自动转存本次文件并重试；其他推送失败也可在结果页点“用临时转存重试”。</p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">
           <div v-for="f in plan.failed" :key="f.name" class="pp-row"><span class="pp-name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
@@ -460,7 +519,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
       </div>
       <div v-else-if="stage === 'result'" class="pp-body">
         <div class="pp-heading" role="status"><h3>提交结果</h3><span>推送成功 {{ result.succeeded.length }} · 推送失败 {{ result.failed.length }}<template v-if="result.unsent.length"> · 尚未提交 {{ result.unsent.length }}</template><template v-if="directSubmittedCount"> · 直链 {{ directSubmittedCount }}</template><template v-if="tempSubmittedCount"> · 临时转存 {{ tempSubmittedCount }}</template></span></div>
-        <p class="pp-note">每项只显示推送是否成功。失败的视频可点右侧“用临时转存重试”：先转存到你的网盘，再用自有直链重新推送，完成后自动永久删除临时副本。</p>
+        <p class="pp-note">直链下载遇到 HTTP 416 时会自动转存本次文件并用个人云盘直链重试；其他失败项也可手动“用临时转存重试”。完成后只回收本次任务创建的临时目录和文件，不会清空或删除网盘原有文件。</p>
         <div v-if="sharePage && (batch.active || failedVideos.length)" class="pp-temp-batch">
           <div class="pp-temp-batch-text">
             <strong v-if="batch.active">批量临时转存 {{ batch.index }}/{{ batch.total }}<template v-if="batch.waiting"> · 等待清理临时副本</template><template v-else> · 正在处理</template></strong>
@@ -507,6 +566,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
           <button class="pp-secondary" :disabled="checking || retrying.size > 0" @click="dismiss">完成</button>
         </template>
       </footer>
+      </template>
     </template>
   </dialog>
 </template>

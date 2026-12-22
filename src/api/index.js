@@ -4,10 +4,15 @@ import { isSharePage, getShareId, getSharePageData } from '../utils/index.js'
 import { driveDeviceId } from '../utils/drive.js'
 import { pikpakError, readResponse } from '../utils/pikpakResponse.js'
 import { collectPages } from '../utils/queue.js'
-import { pickDownloadLink, shareLinkAction } from '../utils/downloadLink.js'
+import {
+  extractDownloadLink, findDownloadLink, readRestorePayload,
+  classifyDriveTask, driveTaskError, pickRestoredFile,
+  buildShareRestorePayload, readRestoreTaskId
+} from '../utils/downloadLink.js'
+import { logStep } from '../utils/log.js'
 
 // 对列表请求与 RPC 都校验 HTTP 状态，禁止把错误 JSON 当作空文件夹。
-async function request(url, { method = 'GET', data, headers = {}, action = '读取目录' } = {}) {
+async function request(url, { method = 'GET', data, headers = {}, action = '读取目录', allowEmpty = false, pikpak = false } = {}) {
   const body = data ? JSON.stringify(data) : undefined
   if (body) headers = { 'Content-Type': 'application/json', ...headers }
   const timeout = 30000
@@ -31,7 +36,10 @@ async function request(url, { method = 'GET', data, headers = {}, action = '读�
     status = result.status
     response = await result.text()
   }
-  return readResponse(status, response, method, action)
+  if (allowEmpty && (status === 204 || status === 205 || response == null || response === '')) return {}
+  const result = readResponse(status, response, method, action)
+  if (pikpak && (result?.error || result?.error_description)) throw pikpakError(status, result, action)
+  return result
 }
 
 // ── 请求头构造 ──
@@ -82,6 +90,11 @@ function getHeader() {
   return headers
 }
 
+// 仅在运行时判断登录态，不缓存、不上报任何令牌内容。
+export function hasPikPakLogin() {
+  return Boolean(getHeader().Authorization)
+}
+
 // ── 文件列表 API ──
 
 async function readDirectory(url, cancelled, recent = false) {
@@ -114,7 +127,7 @@ export function getList(parentId, cancelled) {
 
 // ── 下载链接 API ──
 
-export async function getDownload(id, { restoreMissing = false, restoreFirst = false } = {}) {
+export async function getDownload(id) {
   // 分享页：使用 share/file_info 接口
   if (isSharePage()) {
     const shareId = getShareId()
@@ -122,64 +135,243 @@ export async function getDownload(id, { restoreMissing = false, restoreFirst = f
 
     const data = getSharePageData()
     const passCodeToken = data?.data?.pass_code_token || ''
-    if (!passCodeToken) throw new Error('无法获取下载链接：缺少 pass_code_token')
+    const url = new URL('https://api-drive.mypikpak.com/drive/v1/share/file_info')
+    url.searchParams.set('share_id', shareId)
+    url.searchParams.set('file_id', id)
+    // 无提取码的公开分享只带 share_id/file_id；有 pass_code_token 时继续携带。
+    if (passCodeToken) url.searchParams.set('pass_code_token', passCodeToken)
 
-    const url = `https://api-drive.mypikpak.com/drive/v1/share/file_info?share_id=${shareId}&file_id=${encodeURIComponent(id)}&pass_code_token=${encodeURIComponent(passCodeToken)}`
-    const headers = getHeader()
+    const res = await request(url.href, { headers: getHeader(), action: '取链', pikpak: true })
+    const fileInfo = res?.file_info ?? res?.fileInfo ?? res?.data?.file_info ?? res?.data?.fileInfo ?? res?.data ?? res
+    if (!fileInfo || typeof fileInfo !== 'object') throw new Error('无法获取下载链接：file_info 为空')
 
-    const res = await request(url, { headers, action: '取链' })
-    const fileInfo = res?.file_info
-    if (!fileInfo) throw new Error('无法获取下载链接：file_info 为空')
-
-    // 检查链接保持只读；真正提交时默认优先分享直链，只有确实没有直链，
-    // 或用户主动开启 restoreFirst 时才先转存。失效直链由 416 修复流程兜底。
-    const link = pickDownloadLink(fileInfo)
-    const action = shareLinkAction({
-      hasDirectLink: !!link, loggedIn: !!headers.Authorization, restoreFirst, restoreMissing
-    })
-    if (action === 'direct') return { ...fileInfo, web_content_link: link }
-    if (action === 'missing') {
-      throw new Error('分享接口未返回可用直链。该文件可能受分享权限或转码限制；请直接点“重试”或重新提交，脚本会在登录状态下转存临时副本。')
-    }
-    if (action === 'login-required') {
-      throw new Error('分享接口未返回可用直链，且当前未登录 PikPak，无法转存临时副本。请登录并刷新分享页后重试。')
-    }
-
-    const ancestors = await findShareAncestors(shareId, id, passCodeToken)
-    const restored = await restoreShareFile(shareId, [id], passCodeToken, { ancestors })
-    const ownId = restored[id]
-    if (!ownId) throw new Error('临时转存任务完成，但没有返回副本编号')
-    try {
-      const ownInfo = await getOwnDownload(ownId)
-      const ownLink = pickDownloadLink(ownInfo)
-      if (!ownLink) throw new Error('临时副本已转存，但 PikPak 仍未返回可用直链，请稍后重试')
-      return { ...ownInfo, web_content_link: ownLink, restored_own_id: ownId }
-    } catch (error) {
-      // 副本已经创建；即使后续取链失败，也必须把编号交给清理队列，否则会遗留“Pack From Shared”文件。
-      if (error && typeof error === 'object') error.ownId = ownId
-      throw error
-    }
+    // 登录后的分享响应可能把直链放在外层、data 或不同的链接字段中。
+    // findDownloadLink 不直接访问缺失的 link.url，优先选择原始文件链接，随后用标准字段回填。
+    const found = findDownloadLink(res)
+    if (!found) throw new Error('无法获取下载链接：分享响应中没有可用的 HTTP(S) 直链')
+    logStep('direct', '分享页直链抓取成功（响应字段 ' + found.source + '，登录/匿名自适应）')
+    return { ...fileInfo, web_content_link: found.url }
   }
 
   // 普通页面
-  const fileInfo = await request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?`, { headers: getHeader(), action: '取链' })
-  const link = pickDownloadLink(fileInfo)
-  if (!link) throw new Error('PikPak 未返回可用下载链接，请稍后重试或刷新页面')
-  return { ...fileInfo, web_content_link: link }
+  return request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?_magic=2021&usage=FETCH`, {
+    headers: getHeader(), action: '取链', pikpak: true
+  })
 }
 
-// 恢复下载时，即使当前标签页是分享页，也明确读取自有云盘中的临时副本。
-export function getOwnDownload(id) {
-  return request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?_magic=2021&usage=FETCH`, { headers: getHeader(), action: '取回下载链接' })
+// ── 个人云盘取链 / 临时转存 / 回收站（仅自动恢复运行时调用） ──
+
+function requireLoginHeader(action) {
+  const headers = getHeader()
+  if (!headers.Authorization || !/\s\S/.test(headers.Authorization)) {
+    throw new Error(action + '需要已登录的 PikPak 账号')
+  }
+  return headers
 }
 
-// 账号容量与月度传输额度只读查询。PikPak 没有公开的按日下载/转存用量接口。
+export async function getOwnDownloadLink(id) {
+  if (typeof id !== 'string' || !id) throw new Error('个人云盘取链缺少文件编号')
+  const res = await request(`https://api-drive.mypikpak.com/drive/v1/files/${encodeURIComponent(id)}?_magic=2021&usage=FETCH`, {
+    headers: requireLoginHeader('个人云盘取链'), action: '个人云盘取链', pikpak: true
+  })
+  const link = extractDownloadLink(res)
+  if (!link) throw new Error('个人云盘响应中没有可用的 HTTP(S) 直链')
+  return link
+}
+
+// 账号容量与月度传输额度只读查询（沿用 v2.5.2 的额度栏）。
 export function getQuotaAbout() {
   return request('https://api-drive.mypikpak.com/drive/v1/about', { headers: getHeader(), action: '读取账号空间' })
 }
 
 export function getTransferQuota() {
   return request('https://api-drive.mypikpak.com/vip/v1/quantity/list?type=transfer', { headers: getHeader(), action: '读取月度传输额度' })
+}
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const taskMissing = error => /\b404\b|not.?found|不存在/i.test(String(error?.message || ''))
+
+function uncertain(message) {
+  return Object.assign(new Error(message), { uncertain: true })
+}
+
+function markMutationUncertain(error) {
+  if (error && typeof error === 'object' &&
+      (error.status == null || error.status >= 500 || error.status === 408)) {
+    error.uncertain = true
+  }
+  return error
+}
+
+async function waitForTask(taskId, { missingIsSuccess = false, timeout = 45000, interval = 900 } = {}) {
+  if (!taskId) return {}
+  const deadline = Date.now() + timeout
+  for (;;) {
+    let task
+    try {
+      task = await request(`https://api-drive.mypikpak.com/drive/v1/tasks/${encodeURIComponent(taskId)}`, {
+        headers: requireLoginHeader('查询后台任务'), action: '查询后台任务', pikpak: true
+      })
+    } catch (error) {
+      if (taskMissing(error)) {
+        if (missingIsSuccess) return {}
+        throw uncertain('后台任务在完成前已不可查询，无法确认是否已生成副本')
+      }
+      throw error
+    }
+    const state = classifyDriveTask(task)
+    if (state === 'complete') return task
+    if (state === 'error') {
+      // phase=PHASE_TYPE_ERROR 是服务端明确的终态，不是网络不确定性。
+      throw Object.assign(new Error('PikPak 后台任务失败（' + driveTaskError(task) + '）'), { taskFailed: true })
+    }
+    if (Date.now() >= deadline) throw uncertain('等待 PikPak 后台任务超时，结果不确定')
+    await delay(interval)
+  }
+}
+
+// 为本次临时转存单独建一个空目录。后续只对该目录做清理，绝不触碰网盘原有文件。
+export async function createTempFolder() {
+  const suffix = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+  let res
+  try {
+    res = await request('https://api-drive.mypikpak.com/drive/v1/files', {
+      method: 'POST',
+      data: { kind: 'drive#folder', name: 'PikPakHelperPlus_tmp_' + suffix },
+      headers: requireLoginHeader('创建临时转存目录'), action: '创建临时转存目录', pikpak: true
+    })
+  } catch (error) {
+    throw markMutationUncertain(error)
+  }
+  // 创建接口在不同服务端版本会返回 `{file:{id}}`、`{data:{file:{id}}}` 或文件对象本身。
+  const id = res?.file?.id || res?.data?.file?.id || res?.data?.id || res?.id
+  if (typeof id !== 'string' || !id) throw uncertain('创建临时转存目录后未返回可验证的目录编号')
+  return id
+}
+
+export async function listOwnFolder(folderId) {
+  if (typeof folderId !== 'string' || !folderId) throw new Error('读取临时目录缺少目录编号')
+  const files = []
+  const visited = new Set()
+  let token = ''
+  do {
+    if (visited.has(token)) throw new Error('临时目录分页标记重复，列表不完整')
+    visited.add(token)
+    const url = new URL('https://api-drive.mypikpak.com/drive/v1/files')
+    url.searchParams.set('parent_id', folderId)
+    url.searchParams.set('limit', '500')
+    url.searchParams.set('with_audit', 'false')
+    url.searchParams.set('filters', JSON.stringify({ trashed: { eq: false } }))
+    if (token) url.searchParams.set('page_token', token)
+    const data = await request(url.href, {
+      headers: requireLoginHeader('读取临时转存目录'), action: '读取临时转存目录', pikpak: true
+    })
+    if (!Array.isArray(data?.files)) throw new Error('临时转存目录响应缺少文件列表')
+    files.push(...data.files)
+    token = data.next_page_token ?? ''
+    if (typeof token !== 'string') throw new Error('临时目录分页标记无效')
+  } while (token)
+  return files
+}
+
+// 真实 restore 回执为 restore_status/restore_task_id，任务不保证带 trace_file_ids。
+// 因此先等任务到 PHASE_TYPE_COMPLETE，再从本次单独创建的目录按来源标记确认唯一副本。
+export async function restoreShareFile(job = {}) {
+  const source = job?.source && typeof job.source === 'object' ? job.source : {}
+  const fileId = typeof source.fileId === 'string' ? source.fileId : ''
+  const containerId = typeof job.containerId === 'string' ? job.containerId : ''
+  const shareId = typeof job.shareId === 'string' ? job.shareId : ''
+  const data = buildShareRestorePayload(job)
+  const headers = requireLoginHeader('临时转存')
+  let res
+  try {
+    res = await request('https://api-drive.mypikpak.com/drive/v1/share/restore', {
+      method: 'POST', data, headers, action: '临时转存', pikpak: true, allowEmpty: true
+    })
+  } catch (error) {
+    throw markMutationUncertain(error)
+  }
+  const direct = readRestorePayload(res, fileId)
+  if (direct) return direct
+  const taskId = readRestoreTaskId(res)
+  if (!taskId) throw uncertain('临时转存回执缺少 restore_task_id 或可确认的新副本编号')
+  let task
+  try {
+    task = await waitForTask(taskId)
+  } catch (error) {
+    if (error?.taskFailed) error.uncertain = false
+    throw error
+  }
+  const traced = readRestorePayload(task, fileId)
+  if (traced) return traced
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await delay(750)
+    const files = await listOwnFolder(containerId)
+    const found = pickRestoredFile(files, fileId, shareId)
+    if (found) return found
+    if (files.some(file => file?.kind !== 'drive#folder' && file?.id && file.id !== fileId)) break
+  }
+  throw uncertain('临时转存任务已完成，但临时目录中未找到唯一的新副本，无法安全取链或清理')
+}
+
+export async function listTrash() {
+  const ids = []
+  const visited = new Set()
+  let token = ''
+  do {
+    if (visited.has(token)) throw new Error('回收站分页标记重复，列表不完整')
+    visited.add(token)
+    const url = new URL('https://api-drive.mypikpak.com/drive/v1/files')
+    url.searchParams.set('parent_id', '*')
+    url.searchParams.set('with_audit', 'false')
+    url.searchParams.set('limit', '500')
+    url.searchParams.set('filters', JSON.stringify({ trashed: { eq: true } }))
+    if (token) url.searchParams.set('page_token', token)
+    const data = await request(url.href, {
+      headers: requireLoginHeader('读取回收站'), action: '读取回收站', pikpak: true
+    })
+    if (!Array.isArray(data?.files)) throw new Error('回收站响应缺少文件列表')
+    for (const item of data.files) {
+      if (typeof item?.id !== 'string' || !item.id) throw new Error('回收站列表包含无法识别的项目')
+      ids.push(item.id)
+    }
+    token = data.next_page_token ?? ''
+    if (typeof token !== 'string') throw new Error('回收站分页标记无效')
+  } while (token)
+  return [...new Set(ids)]
+}
+
+async function batchAction(action, target) {
+  const ids = (Array.isArray(target) ? target : [target])
+    .map(id => typeof id === 'string' ? id.trim() : '')
+    .filter(Boolean)
+  if (!ids.length || ids.some(id => !id)) throw new Error(action + '缺少明确的目标编号')
+  const headers = requireLoginHeader(action)
+  const res = await request('https://api-drive.mypikpak.com/drive/v1/files:' + action, {
+    method: 'POST', data: { ids: [...new Set(ids)] }, headers, action, pikpak: true, allowEmpty: true
+  })
+  // 批量删除/移入回收站是后台任务。等待终态后再读回收站，避免刚发请求就误判“没删掉”。
+  const taskId = typeof res?.task_id === 'string' ? res.task_id
+    : (typeof res?.id === 'string' ? res.id : '')
+  if (taskId) await waitForTask(taskId, { missingIsSuccess: true })
+  return res
+}
+
+export function trashOwnedFile(id) {
+  return batchAction('batchTrash', id)
+}
+
+export function deleteOwnedFilePermanently(id) {
+  return batchAction('batchDelete', id)
+}
+
+export async function emptyTrash() {
+  const res = await request('https://api-drive.mypikpak.com/drive/v1/files/trash:empty', {
+    method: 'PATCH', headers: requireLoginHeader('清空回收站'), action: '清空回收站', pikpak: true, allowEmpty: true
+  })
+  const taskId = typeof res?.task_id === 'string' ? res.task_id
+    : (typeof res?.id === 'string' ? res.id : '')
+  if (taskId) await waitForTask(taskId, { missingIsSuccess: true })
 }
 
 // ── Aria2 RPC 推送 ──
@@ -272,143 +464,9 @@ export function restoreToDrive(shareId, fileIds, passCodeToken) {
     'https://api-drive.mypikpak.com/drive/v1/share/restore',
     {
       method: 'POST',
-      data: { share_id: shareId, file_ids: fileIds, pass_code_token: passCodeToken },
-      headers: getHeader()
+      data: { share_id: shareId, file_ids: fileIds, pass_code_token: passCodeToken,
+        params: { trace_file_ids: fileIds.join(',') } },
+      headers: getHeader(), action: '转存', pikpak: true
     }
   )
-}
-
-export function shareRestoreToken() {
-  return getSharePageData()?.data?.pass_code_token || ''
-}
-
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
-
-function traceIds(trace, fileIds) {
-  let value = trace
-  if (typeof value === 'string') {
-    try { value = JSON.parse(value) } catch { value = null }
-  }
-  if (Array.isArray(value)) return fileIds.map((_, i) => value[i])
-  if (value && typeof value === 'object') return fileIds.map(id => value[id])
-  return []
-}
-
-function traceMap(trace, ids) {
-  const mapped = traceIds(trace, ids)
-  return ids.every((_, i) => mapped[i]) ? Object.fromEntries(ids.map((id, i) => [id, mapped[i]])) : null
-}
-
-// 在分享根目录逐层定位文件，只有祖先链完整时才调用转存。
-export async function findShareAncestors(shareId, fileId, passCodeToken, cancelled = () => false) {
-  const queue = [{ parent: '', path: [] }]
-  const seen = new Set()
-  while (queue.length) {
-    if (cancelled()) throw new Error('已停止读取')
-    const { parent, path } = queue.shift()
-    if (seen.has(parent)) continue
-    seen.add(parent)
-    const { files } = await fetchShareFiles(shareId, parent, passCodeToken, cancelled)
-    if (files.some(file => file.id === fileId)) return path
-    for (const file of files) {
-      if (file.kind === 'drive#folder' && !seen.has(file.id)) {
-        queue.push({ parent: file.id, path: [...path, file.id] })
-      }
-    }
-  }
-  throw new Error('未找到原分享文件，可能已被分享者移除或移动')
-}
-
-export async function restoreShareFile(shareId, fileIds, passCodeToken, { ancestors = [], timeout = 90000, interval = 1000 } = {}) {
-  if (!shareId) throw new Error('缺少分享编号，无法恢复云端临时文件')
-  if (!passCodeToken) throw new Error('分享访问令牌不可用，请刷新分享页后重试')
-  const ids = Array.isArray(fileIds) ? fileIds : [fileIds]
-  const body = {
-    share_id: shareId, file_ids: ids, pass_code_token: passCodeToken,
-    params: { trace_file_ids: ids.join(',') }
-  }
-  if (ancestors.length) body.ancestor_ids = ancestors
-  const response = await request('https://api-drive.mypikpak.com/drive/v1/share/restore', {
-    method: 'POST', data: body, headers: getHeader(), action: '恢复云端临时文件'
-  })
-  if (response?.error || response?.error_code) {
-    throw new Error(response.error_description || response.error || '恢复云端临时文件失败')
-  }
-  const immediate = traceMap(response?.params?.trace_file_ids, ids)
-  if (immediate) return immediate
-
-  const taskId = response?.task_id || response?.id
-  if (!taskId) throw new Error('恢复任务未返回任务编号')
-  const until = Date.now() + timeout
-  while (Date.now() < until) {
-    const task = await request(`https://api-drive.mypikpak.com/drive/v1/tasks/${encodeURIComponent(taskId)}`, {
-      headers: getHeader(), action: '查询恢复任务'
-    })
-    const status = String(task?.status || task?.phase || task?.state || '').toUpperCase()
-    if (/ERROR|FAILED|CANCEL/.test(status)) {
-      throw new Error(task?.error_description || task?.error || '恢复云端临时文件失败')
-    }
-    const completed = /COMPLETE|SUCCESS|FINISH|DONE/.test(status) || Number(task?.progress) >= 100
-    const trace = task?.params?.trace_file_ids
-    if (completed || trace) {
-      const mapped = traceMap(trace, ids)
-      if (mapped) return mapped
-    }
-    await wait(interval)
-  }
-  throw new Error('恢复云端临时文件超时，请稍后重试')
-}
-
-async function waitForDriveTask(taskId, action, timeout = 60000, interval = 1000) {
-  if (!taskId) return
-  const until = Date.now() + timeout
-  while (Date.now() < until) {
-    let task
-    try {
-      task = await request(`https://api-drive.mypikpak.com/drive/v1/tasks/${encodeURIComponent(taskId)}`, {
-        headers: getHeader(), action: '查询' + action + '任务'
-      })
-    } catch (error) {
-      // 任务完成得很快时可能已经从任务列表移除，按已完成处理。
-      if (/not.?found|not exist|不存在/i.test(String(error?.message || ''))) return
-      throw error
-    }
-    const phase = String(task?.phase || task?.status || task?.state || '').toUpperCase()
-    if (/ERROR|FAILED|CANCEL/.test(phase)) {
-      throw new Error(task?.error_description || task?.error || (action + '失败'))
-    }
-    if (/COMPLETE|SUCCESS|FINISH|DONE/.test(phase) || Number(task?.progress) >= 100) return
-    await wait(interval)
-  }
-  throw new Error(action + '超时，请稍后重试')
-}
-
-function assertDriveResult(response, action) {
-  if (response?.error || response?.error_code || response?.error_description) {
-    throw pikpakError(200, response, action)
-  }
-  return response
-}
-
-// 删除脚本创建的临时副本。batchTrash 只是移入回收站，仍会占用网盘空间；
-// 这里按文件编号永久删除，不会动其他文件。
-export async function deleteOwnFilesPermanently(fileIds) {
-  const ids = (Array.isArray(fileIds) ? fileIds : [fileIds]).filter(Boolean)
-  if (!ids.length) return {}
-  const action = '永久删除临时转存文件'
-  const response = assertDriveResult(await request('https://api-drive.mypikpak.com/drive/v1/files:batchDelete', {
-    method: 'POST', data: { ids }, headers: getHeader(), action
-  }), action)
-  await waitForDriveTask(response?.task_id || response?.id, action)
-  return response
-}
-
-// 清空整个回收站是用户的显式选择；只由界面确认或 opt-in 的自动清理调用。
-export async function emptyTrash() {
-  const action = '清空回收站'
-  const response = assertDriveResult(await request('https://api-drive.mypikpak.com/drive/v1/files/trash:empty', {
-    method: 'PATCH', headers: getHeader(), action
-  }), action)
-  await waitForDriveTask(response?.task_id || response?.id, action)
-  return response
 }

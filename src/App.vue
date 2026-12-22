@@ -11,7 +11,7 @@ const service = useAria2Connection()
 const visible = ref(isPluginPage())
 const count = ref(0)
 let timer
-let cleanupTimer
+let recoveryTimer
 // 页面与用户脚本可能使用不同的 Vue 运行时，不能用 computed 跟踪站点 Pinia。
 function sync(force = false) {
   visible.value = isPluginPage()
@@ -21,8 +21,8 @@ function sync(force = false) {
 function refresh() {
   sync(true)
 }
-function runCleanup() {
-  if (!document.hidden) service.sweepTempCleanup?.().catch(() => {})
+function runRecovery() {
+  if (!document.hidden) service.recovery?.sync().catch(() => {})
 }
 function closeDialog() {
   source.value = null
@@ -30,21 +30,21 @@ function closeDialog() {
 }
 onMounted(() => {
   refresh()
-  runCleanup()
+  runRecovery()
   document.addEventListener('visibilitychange', refresh)
-  document.addEventListener('visibilitychange', runCleanup)
+  document.addEventListener('visibilitychange', runRecovery)
   timer = setInterval(sync, 600)
-  cleanupTimer = setInterval(runCleanup, 10000)
+  recoveryTimer = setInterval(runRecovery, 2000)
 })
 onUnmounted(() => {
   clearInterval(timer)
-  clearInterval(cleanupTimer)
+  clearInterval(recoveryTimer)
   document.removeEventListener('visibilitychange', refresh)
-  document.removeEventListener('visibilitychange', runCleanup)
+  document.removeEventListener('visibilitychange', runRecovery)
 })
 </script>
 
 <template>
-  <FloatingWindow v-if="visible" :count="count" @download="source = createSource()"/>
+  <FloatingWindow v-if="visible" :count="count" :recovery="service.recovery" @download="source = createSource()"/>
   <AriaDownloadDialog v-if="source" :source="source" :service="service" @close="closeDialog"/>
 </template>
