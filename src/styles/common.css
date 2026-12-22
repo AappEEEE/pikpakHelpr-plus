@@ -261,8 +261,14 @@ dialog.pp-helper {
 .pp-helper .pp-outcome .pp-ok { flex:none; white-space:nowrap; font-weight:600; }
 .pp-helper .pp-result-note { max-width:42%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pp-helper .pp-retry-temp { flex:none; min-height:32px; padding:0 10px; font-size:12px; display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
+.pp-helper .pp-temp-batch { display:flex; align-items:center; gap:12px; padding:10px 20px; border-top:1px solid #dce7fb; border-bottom:1px solid #dce7fb; background:#f1f6ff; font-size:13px; }
+.pp-helper .pp-temp-batch-text { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; color:#3e567e; }
+.pp-helper .pp-temp-batch-text strong { color:#1555c9; }
+.pp-helper .pp-temp-batch-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pp-helper .pp-temp-batch .pp-retry-temp { flex:none; min-height:36px; }
 @media(max-width:620px) {
   .pp-helper .pp-outcome { align-items:center; }
   .pp-helper .pp-outcome .pp-result-note { order:4; max-width:100%; flex-basis:100%; text-align:left; }
   .pp-helper .pp-outcome .pp-retry-temp { order:3; margin-left:auto; }
+  .pp-helper .pp-temp-batch { padding:9px 14px; align-items:flex-start; }
 }

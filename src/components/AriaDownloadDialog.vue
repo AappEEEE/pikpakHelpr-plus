@@ -24,8 +24,8 @@ const list = ref()
 const stage = ref('pick')
 const settings = ref(false)
 const config = ref(service.config())
-// 历史只用于后台 416 修复和清理临时副本，不再作为界面推送门槛。
-const { status, send } = useHistory(source, service, config, stage, rows, chosen, trail)
+// 历史只用于后台 416 修复、清理临时副本，以及串行转存时等待空间释放，不再作为界面推送门槛。
+const { status, send, sync } = useHistory(source, service, config, stage, rows, chosen, trail)
 const downloader = computed(() => downloaderName(config.value.downloader))
 const trashBusy = ref(false)
 const connection = ref('')
@@ -42,6 +42,8 @@ const checking = ref(false)
 const stoppingCheck = ref(false)
 const checks = ref(new Map())
 const retrying = ref(new Set())
+const batch = ref({ active: false, cancel: false, index: 0, total: 0, current: '', waiting: false })
+const failedVideos = computed(() => result.value.failed.filter(isVideo))
 const retryRows = computed(() => [...result.value.unsent, ...result.value.failed])
 const smart = ref(false)
 const onlyPicked = ref(false)
@@ -180,10 +182,12 @@ function dismiss() {
   if (settings.value) { settings.value = false; return }
   if (stage.value === 'sending') { notice.value = '正在等待下载器回执，请稍候'; return }
   if (stage.value === 'scan') { back(); return }
+  if (batch.value.active) batch.value.cancel = true
   modal.value.close()
   emit('close')
 }
 function back() {
+  if (batch.value.active) batch.value.cancel = true
   generation++
   stage.value = 'pick'
   retrying.value.clear()
@@ -242,10 +246,11 @@ async function sendBatch(batch, destination, retry) {
     : ''
   stage.value = 'result'
 }
-// 失败视频可用临时转存再试一次：强制 restoreFirst，不依赖初始设置，也不改全局配置。
-async function retryWithTemp(row) {
-  if (retrying.value.has(row.id) || stage.value === 'sending') return
-  if (!sharePage || !config.value.host) { notice.value = '临时转存重试仅适用于分享页并需先配置下载器'; return }
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+// 临时转存强制 restoreFirst，不依赖初始设置，也不改全局配置。
+async function retryWithTemp(row, { fromBatch = false } = {}) {
+  if (retrying.value.has(row.id) || retrying.value.size || stage.value === 'sending' || (!fromBatch && batch.value.active)) return false
+  if (!sharePage || !config.value.host) { notice.value = '临时转存重试仅适用于分享页并需先配置下载器'; return false }
   retrying.value.add(row.id)
   notice.value = '正在转存临时副本并重新提交：' + row.name
   try {
@@ -260,12 +265,75 @@ async function retryWithTemp(row) {
     result.value.accepted = result.value.succeeded.length
     result.value.unsent = result.value.unsent.filter(f => f.id !== row.id)
     notice.value = '已用临时转存重新推送：' + row.name + '。完成后会自动永久删除临时副本。'
+    return true
   } catch (error) {
     const failed = result.value.failed.map(f => f.id === row.id ? { ...f, reason: error?.message || '临时转存重试失败' } : f)
     result.value.failed = failed
     notice.value = '临时转存重试失败：' + (error?.message || '请稍后重试')
+    return false
   } finally {
     retrying.value.delete(row.id)
+  }
+}
+
+// 等本次临时副本下载完成并被永久删除，确认空间释放后才允许下一项。
+async function waitTempCleaned(row) {
+  while (batch.value.active && !batch.value.cancel && stage.value === 'result') {
+    await sync()
+    const info = status(row)
+    const repair = info.record?.repair || {}
+    if (repair.state === 'cleaned' || repair.cleanupDoneAt) return true
+    if (repair.cleanupError) {
+      notice.value = '临时副本清理未确认，已停止后续转存：' + repair.cleanupError
+      return false
+    }
+    if (info.state === 'error') {
+      notice.value = '临时转存后的下载失败，已停止后续转存。已转存的临时副本仍保留，可在网盘处理后再继续。'
+      return false
+    }
+    await sleep(2000)
+  }
+  return false
+}
+
+// 逐个转存并等待清理：任何时刻最多只新增一份临时副本，因此失败视频总和超过免费空间也不会同时占满。
+async function retryAllWithTemp() {
+  if (batch.value.active || retrying.value.size || !sharePage) return
+  const targets = result.value.failed.filter(isVideo).map(row => ({ ...row }))
+  if (!targets.length) return
+  batch.value = { active: true, cancel: false, index: 0, total: targets.length, current: '', waiting: false }
+  let pushed = 0, failed = 0, stopped = false
+  for (let i = 0; i < targets.length; i++) {
+    if (batch.value.cancel || stage.value !== 'result') { stopped = true; break }
+    const row = targets[i]
+    batch.value.index = i + 1
+    batch.value.current = row.name
+    batch.value.waiting = false
+    notice.value = `批量临时转存 ${i + 1}/${targets.length}：正在转存并推送 ${row.name}`
+    const ok = await retryWithTemp(row, { fromBatch: true })
+    if (ok) {
+      pushed++
+      batch.value.waiting = true
+      notice.value = `批量临时转存 ${i + 1}/${targets.length}：等待下载完成并永久删除临时副本后继续`
+      const freed = await waitTempCleaned(row)
+      batch.value.waiting = false
+      if (!freed) { stopped = true; break }
+    } else {
+      failed++
+    }
+  }
+  const interrupted = batch.value.cancel || stopped
+  const processed = batch.value.index
+  batch.value.active = false
+  batch.value.waiting = false
+  batch.value.current = ''
+  if (interrupted) {
+    // 清理失败/下载失败时 notice 已是具体原因，不覆盖；仅取消或离开结果页时写汇总。
+    if (batch.value.cancel || stage.value !== 'result') {
+      notice.value = `已停止后续临时转存。已推送 ${pushed} 项，未处理 ${Math.max(0, targets.length - processed)} 项；当前任务的下载与清理不受影响。`
+    }
+  } else {
+    notice.value = `失败视频逐个临时转存完成：已推送 ${pushed} 项` + (failed ? `，转存或推送失败 ${failed} 项（可单独重试）` : '') + '。每项均在上一个临时副本清理后才继续。'
   }
 }
 async function remove(row) {
@@ -294,7 +362,7 @@ onMounted(() => {
   refreshQuota()
   quotaTimer = setInterval(() => { if (!document.hidden) refreshQuota(true) }, 30000)
 })
-onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; clearInterval(quotaTimer) })
+onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation++; checkId++; quotaRun++; clearInterval(quotaTimer) })
 </script>
 
 <template>
@@ -393,6 +461,16 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
       <div v-else-if="stage === 'result'" class="pp-body">
         <div class="pp-heading" role="status"><h3>提交结果</h3><span>推送成功 {{ result.succeeded.length }} · 推送失败 {{ result.failed.length }}<template v-if="result.unsent.length"> · 尚未提交 {{ result.unsent.length }}</template><template v-if="directSubmittedCount"> · 直链 {{ directSubmittedCount }}</template><template v-if="tempSubmittedCount"> · 临时转存 {{ tempSubmittedCount }}</template></span></div>
         <p class="pp-note">每项只显示推送是否成功。失败的视频可点右侧“用临时转存重试”：先转存到你的网盘，再用自有直链重新推送，完成后自动永久删除临时副本。</p>
+        <div v-if="sharePage && (batch.active || failedVideos.length)" class="pp-temp-batch">
+          <div class="pp-temp-batch-text">
+            <strong v-if="batch.active">批量临时转存 {{ batch.index }}/{{ batch.total }}<template v-if="batch.waiting"> · 等待清理临时副本</template><template v-else> · 正在处理</template></strong>
+            <strong v-else>失败视频 {{ failedVideos.length }} 个</strong>
+            <span v-if="batch.active" class="pp-temp-batch-name" :title="batch.current">{{ batch.current }}</span>
+            <span v-else>把所有失败视频逐个转存并推送；任意时刻只保留一份临时副本，超过 6 GB 也不会同时占满。</span>
+          </div>
+          <button v-if="batch.active" class="pp-secondary" @click="batch.cancel = true">停止后续</button>
+          <button v-else class="pp-secondary pp-retry-temp" :disabled="retrying.size > 0 || checking" @click="retryAllWithTemp"><Icon name="sparkle" :size="14"/>一键临时转存全部（{{ failedVideos.length }}）</button>
+        </div>
         <BatchFilter v-if="result.unsent.length" :selection="retrySelection" retry :checking="checking" @check="checkLinks"/>
         <div class="pp-scroll">
           <div v-for="f in outcomes" :key="f.id" class="pp-row pp-outcome">
@@ -400,7 +478,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
             <span class="pp-name" :title="[...(f.path || []), f.name].join('/')">{{ f.name }}</span>
             <span v-if="f.reason" class="pp-danger pp-result-note" :title="f.reason">推送失败：{{ f.reason }}</span>
             <span v-else class="pp-ok">推送成功<template v-if="sharePage"> · {{ f.temp ? '临时转存' : '直链下载' }}</template></span>
-            <button v-if="f.reason && sharePage && isVideo(f)" class="pp-secondary pp-retry-temp" :disabled="retrying.has(f.id) || stage === 'sending' || checking" @click="retryWithTemp(f)"><Icon name="sparkle" :size="14"/>{{ retrying.has(f.id) ? '转存重试中…' : '用临时转存重试' }}</button>
+            <button v-if="f.reason && sharePage && isVideo(f)" class="pp-secondary pp-retry-temp" :disabled="batch.active || retrying.size > 0 || stage === 'sending' || checking" @click="retryWithTemp(f)"><Icon name="sparkle" :size="14"/>{{ retrying.has(f.id) ? '转存重试中…' : '用临时转存重试' }}</button>
           </div>
           <div v-if="!outcomes.length && !result.unsent.length" class="pp-empty"><Icon name="check" :size="36"/>下载器已接收全部任务</div>
         </div>
