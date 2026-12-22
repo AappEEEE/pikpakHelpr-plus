@@ -668,6 +668,17 @@ export function createRecoveryManager(dependencies) {
     return load()
   }
 
+  // 只清除已经记录的步骤日志，不改变任务、计数、临时目录编号或任何云盘对象。
+  // 先按当前存储重新读取再保存，避免用旧快照覆盖后台刚更新的恢复进度。
+  function clearLogs() {
+    const state = load()
+    const removed = state.logs.length
+    if (!removed) return 0
+    state.logs = []
+    save(state)
+    return removed
+  }
+
   // 供“先转存再下载”和结果页显式重试等待新 GID。所有阶段仍复用 sync 的
   // 同一状态机与上限；下载完成后的清理继续由后台 sync 负责，不在 UI 线程长等。
   async function advance(id) {
@@ -696,5 +707,5 @@ export function createRecoveryManager(dependencies) {
     throw new Error('恢复任务未在限定步数内完成，已保留状态并交由后台按上限继续')
   }
 
-  return { register, sync, snapshot, advance }
+  return { register, sync, snapshot, advance, clearLogs }
 }

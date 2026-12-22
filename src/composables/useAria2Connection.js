@@ -129,6 +129,11 @@ export function useAria2Connection() {
     async advance(id) {
       try { return await recovery.advance(id) } finally { refreshRecovery() }
     },
+    clearLogs() {
+      const removed = recovery.clearLogs()
+      refreshRecovery()
+      return removed
+    },
     jobFor(fileId) {
       return recoveryState.value.jobs
         .filter(job => job.source?.fileId === fileId)

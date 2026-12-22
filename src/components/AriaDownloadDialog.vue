@@ -75,6 +75,11 @@ function smartReason(file) {
   if (selection.checked(file) === pick) return reason
   return pick ? '手动取消' : '手动补选'
 }
+function clearRecoveryLogs() {
+  if (!recoveryLogs.value.length || !service.recovery?.clearLogs) return
+  if (!window.confirm('确定清除已记录的全部恢复日志？\n\n只清除日志，不会取消、重置或重试恢复任务，也不会删除任何云盘文件。进行中的任务之后产生的新日志仍会继续显示。')) return
+  service.recovery.clearLogs()
+}
 const reviewRows = computed(() => {
   if (!suggestions.value) return plan.value.items
   const first = [], rest = []
@@ -424,6 +429,8 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
         <div class="pp-recovery-head">
           <h3>416 自动恢复 · 步骤日志</h3>
           <span>{{ recoverySummary }}</span>
+          <button class="pp-link pp-clear-logs" :disabled="!recoveryLogs.length || !service.recovery?.clearLogs"
+            title="只清除日志记录，不取消恢复任务，也不删除网盘文件" @click="clearRecoveryLogs">清除日志</button>
           <button class="pp-link" @click="showRecovery = false">返回下载助手</button>
         </div>
         <p class="pp-note">自动流程仅清理带本任务独立副本编号的临时文件；清理前回收站非空或状态未知时绝不整桶清空，达到重试上限即停并保留现场。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>

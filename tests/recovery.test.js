@@ -500,3 +500,42 @@ test('个人云盘直链任务下载完成后，首次直链成功任务无需�
   assert.equal(done.cleanupReason, 'complete')
   assert.equal(recovered.trash.length, 0)
 })
+
+test('清除日志只移除日志，不改变任务进度，也不触发任何网盘或下载器操作', async () => {
+  const h = setup({ trash: ['user-keep'] })
+  await prepareRecoveredDownload(h)
+  const before = h.current()
+  const logsBefore = h.manager.snapshot().logs
+  const callsBefore = h.calls.slice()
+  assert.ok(logsBefore.length > 0)
+
+  assert.equal(h.manager.clearLogs(), logsBefore.length)
+  const cleaned = h.manager.snapshot()
+  assert.deepEqual(cleaned.logs, [])
+  assert.deepEqual(cleaned.jobs, [before])
+  assert.deepEqual(h.calls, callsBefore)
+  assert.deepEqual(h.trash, ['user-keep'])
+
+  // 幂等：没有日志时不写入、不报错，也不影响已有任务。
+  assert.equal(h.manager.clearLogs(), 0)
+  assert.deepEqual(h.manager.snapshot().jobs, [before])
+})
+
+test('清除日志后仍在进行的恢复任务继续完成，只保留清除之后产生的新日志', async () => {
+  const h = setup()
+  await prepareRecoveredDownload(h)
+  const oldMessages = h.manager.snapshot().logs.map(entry => entry.message)
+  assert.ok(oldMessages.length > 0)
+  assert.equal(h.manager.clearLogs(), oldMessages.length)
+
+  h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', status: 'complete' })
+  await h.manager.sync()
+  assert.equal(h.current().phase, 'done')
+  assert.equal(h.current().tempRemoved, true)
+
+  const newLogs = h.manager.snapshot().logs
+  assert.ok(newLogs.length > 0, '清除后新发生的事件应继续记录')
+  assert.equal(newLogs.some(entry => oldMessages.includes(entry.message)), false)
+  assert.ok(newLogs.some(entry => entry.step === 'download' && entry.message.includes('下载完成')))
+  assert.ok(newLogs.some(entry => entry.step === 'trash'))
+})
