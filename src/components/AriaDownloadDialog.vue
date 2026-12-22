@@ -55,7 +55,7 @@ const retryRows = computed(() => [...result.value.failed, ...result.value.unsent
 const batchPlan = computed(() => splitPlan(plan.value.items, status, includeSent.value))
 const selection = useBatchSelection(computed(() => batchPlan.value.send))
 const retrySelection = useBatchSelection(computed(() => splitPlan(retryRows.value, status).send))
-const tempFirst = computed(() => config.value.shareRestore !== false && sharePage)
+const tempFirst = computed(() => config.value.restoreFirst === true && sharePage)
 const tempSubmittedCount = computed(() => submitted.value.filter(f => status(f).temp).length)
 
 async function checkLinks() {
@@ -460,7 +460,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; 
         <p v-if="batchPlan.pending.length" class="pp-alert">待核对文件已暂缓。点击对应标签确认旧任务或允许重推。</p>
         <p v-if="sharePage && !plan.failed.length && batchPlan.send.length" class="pp-note pp-temp-note">
           <template v-if="tempFirst"><b>临时转存：</b>已登录时先转存到你的网盘再下载（每项消耗一次转存额度，完成后自动清理）；未登录且直链可用时仍直连。</template>
-          <template v-else><b>直链优先：</b>先尝试分享直链，只有下载器报 416 才转存并重试，可能先白跑一次下载；可在设置中开启“分享文件先转存再下载”。</template>
+          <template v-else><b>直链优先：</b>先尝试分享直链，只有下载器报 416 才转存并重试，不提前消耗转存额度；可在设置中开启“分享文件先转存再下载”。</template>
         </p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">

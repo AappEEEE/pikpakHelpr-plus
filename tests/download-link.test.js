@@ -11,13 +11,15 @@ test('安全提取直链：跳过没有 link 的媒体条目，优先使用有�
   assert.equal(pickDownloadLink({ medias: [{ link: { url: '' } }, { link: { url: 'http://cdn.example/third.mp4' } }] }), 'http://cdn.example/third.mp4')
 })
 
-test('分享下载策略：检查只读，登录后默认先转存，选中直链及未登录仍有直连回退', () => {
+test('分享下载策略：检查只读，默认直链优先，没有直链或明确开启先转存时才转存', () => {
   // 检查链接永远不触发转存。
   assert.equal(shareLinkAction({ hasDirectLink: true, loggedIn: true }), 'direct')
   assert.equal(shareLinkAction({ hasDirectLink: false, loggedIn: true }), 'missing')
-  // 真正提交：已登录且开启“先转存”，即使有分享直链也直接取自有副本。
+  // 真正提交：有分享直链时默认直连，不提前消耗转存额度，416 后交给自动修复。
+  assert.equal(shareLinkAction({ hasDirectLink: true, loggedIn: true, restoreMissing: true }), 'direct')
+  // 只有明确开启“先转存”且已登录，才直接取自有副本。
   assert.equal(shareLinkAction({ hasDirectLink: true, loggedIn: true, restoreMissing: true, restoreFirst: true }), 'restore')
-  // 关闭“先转存”仍沿用原来的直链优先 + 416 后恢复策略。
+  // 明确关闭“先转存”时同样直链优先。
   assert.equal(shareLinkAction({ hasDirectLink: true, loggedIn: true, restoreMissing: true, restoreFirst: false }), 'direct')
   // 未登录不阻断原本可用的免登录直链。
   assert.equal(shareLinkAction({ hasDirectLink: true, loggedIn: false, restoreMissing: true, restoreFirst: true }), 'direct')

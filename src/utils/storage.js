@@ -8,7 +8,9 @@ export const downloaderName = value => downloaders[value] || downloaders.aria2
 export function getAriaConfig() {
   const config = typeof GM_getValue === 'function' && GM_getValue(CONFIG_KEY, null)
   if (config && typeof config.host === 'string') {
-    return { downloader: 'aria2', ...config, shareRestore: config.shareRestore !== false }
+    // v2.4.2 曾默认开启 shareRestore，普通用户可能无意保存过该值。
+    // 改用新的 restoreFirst 开关，避免升级后继续绕过直链优先策略。
+    return { downloader: 'aria2', ...config, restoreFirst: config.restoreFirst === true }
   }
   const host = localStorage.getItem('ariaHost') || ''
   return {
@@ -17,11 +19,11 @@ export function getAriaConfig() {
     path: localStorage.getItem('ariaPath') || '',
     token: localStorage.getItem('ariaToken') || '',
     params: localStorage.getItem('ariaParams') || '',
-    shareRestore: true
+    restoreFirst: false
   }
 }
 
-export function validateConfig({ host, path, token, params, downloader = 'aria2', shareRestore = true }) {
+export function validateConfig({ host, path, token, params, downloader = 'aria2', restoreFirst = false }) {
   let url
   try { url = new URL(host) } catch { throw new Error('请填写完整的 RPC 地址') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
@@ -30,7 +32,7 @@ export function validateConfig({ host, path, token, params, downloader = 'aria2'
   return {
     downloader: Object.hasOwn(downloaders, downloader) ? downloader : 'aria2',
     host: url.href, path: path.trim(), token, params: params.trim(),
-    shareRestore: shareRestore !== false
+    restoreFirst: restoreFirst === true
   }
 }
 

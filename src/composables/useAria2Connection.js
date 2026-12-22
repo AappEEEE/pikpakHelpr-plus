@@ -161,7 +161,7 @@ export function useAria2Connection() {
       try {
         const gid = await submitFile(
           item, target,
-          id => getDownload(id, { restoreMissing: true, restoreFirst: target.shareRestore !== false }),
+          id => getDownload(id, { restoreMissing: true, restoreFirst: target.restoreFirst === true }),
           rpc,
           info => { ownId = info?.restored_own_id || '' }
         )

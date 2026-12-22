@@ -131,8 +131,8 @@ export async function getDownload(id, { restoreMissing = false, restoreFirst = f
     const fileInfo = res?.file_info
     if (!fileInfo) throw new Error('无法获取下载链接：file_info 为空')
 
-    // 检查链接保持只读；真正提交时默认由已登录账号先转存临时副本再取新直链。
-    // 关闭“先转存”或未登录时仍优先直连，416 后再走转存恢复。
+    // 检查链接保持只读；真正提交时默认优先分享直链，只有确实没有直链，
+    // 或用户主动开启 restoreFirst 时才先转存。失效直链由 416 修复流程兜底。
     const link = pickDownloadLink(fileInfo)
     const action = shareLinkAction({
       hasDirectLink: !!link, loggedIn: !!headers.Authorization, restoreFirst, restoreMissing
