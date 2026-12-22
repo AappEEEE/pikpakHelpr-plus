@@ -5,6 +5,8 @@ import { formatBytes } from '../utils/format.js'
 import { isFolder, isVideo, scanSelection, submitBatch, mergeResult, linkInterval } from '../utils/queue.js'
 import { useHistory } from '../composables/useHistory.js'
 import { splitPlan, needsCheck } from '../utils/history.js'
+import { downloaderName } from '../utils/storage.js'
+import { parseSpaceQuota, parseTransferQuota } from '../utils/quota.js'
 import { useBatchSelection } from '../composables/useBatchSelection.js'
 import BatchFilter from './BatchFilter.vue'
 import HistoryBadge from './HistoryBadge.vue'
@@ -24,8 +26,10 @@ const list = ref()
 const stage = ref('pick')
 const settings = ref(false)
 const config = ref(service.config())
-const { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key } =
+const { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key, retryRepair } =
   useHistory(source, service, config, stage, rows, chosen, trail)
+const downloader = computed(() => downloaderName(config.value.downloader))
+const repairBusy = ref(false)
 const counters = computed(() => {
   const counts = { all: filtered.value.length, new: 0, failed: 0, partial: 0, sent: 0, check: 0, folder: 0 }
   for (const row of filtered.value) counts[category(row)]++
@@ -34,6 +38,7 @@ const counters = computed(() => {
 const groups = { all: '全部', new: '未推送', sent: '已推送', partial: '部分推送', failed: '失败或取消', check: '待核对', folder: '待核对目录' }
 const details = computed(() => inspected.value && status(inspected.value))
 const connection = ref('')
+const quota = ref({ loading: false, space: null, transfer: null, error: '', updatedAt: '' })
 const notice = ref('')
 const progress = ref({})
 const plan = ref({ items: [], failed: [], skipped: 0 })
@@ -57,7 +62,7 @@ async function checkLinks() {
   stoppingCheck.value = false
   checks.value.clear()
   let ok = 0
-  notice.value = '正在检查链接，不会推送到 Aria2'
+  notice.value = '正在检查链接，不会推送到下载器'
   try {
     for (const f of items) {
       if (stoppingCheck.value || run !== generation || source.route !== location.pathname) break
@@ -90,6 +95,13 @@ const percentage = computed(() => {
 const size = n => n == null ? '—' : formatBytes(Number(n) || 0)
 let generation = 0
 let checkId = 0
+let quotaRun = 0
+let quotaTimer
+const quotaTransferPercent = computed(() => {
+  const transfer = quota.value.transfer
+  if (!transfer || transfer.used == null || !transfer.limit) return null
+  return Math.max(0, Math.min(100, Math.round(transfer.used / transfer.limit * 100)))
+})
 
 async function check() {
   const id = ++checkId
@@ -100,6 +112,25 @@ async function check() {
     if (id === checkId) connection.value = '已连接'
   } catch {
     if (id === checkId) connection.value = '连接失败'
+  }
+}
+async function refreshQuota(silent = false) {
+  if (!service.quota) return
+  const run = ++quotaRun
+  if (!silent) quota.value = { ...quota.value, loading: true, error: '' }
+  try {
+    const raw = await service.quota()
+    if (run !== quotaRun) return
+    quota.value = {
+      loading: false,
+      space: parseSpaceQuota(raw.about),
+      transfer: parseTransferQuota(raw.transfer),
+      error: '',
+      updatedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    }
+  } catch (error) {
+    if (run !== quotaRun) return
+    quota.value = { ...quota.value, loading: false, error: error?.message || '账号额度读取失败' }
   }
 }
 function saved(value) {
@@ -116,7 +147,7 @@ function dismiss() {
   if (checking.value) { stoppingCheck.value = true; return }
   if (inspected.value) { inspected.value = null; return }
   if (settings.value) { settings.value = false; return }
-  if (stage.value === 'sending') { notice.value = '正在等待 Aria2 回执，请稍候'; return }
+  if (stage.value === 'sending') { notice.value = '正在等待下载器回执，请稍候'; return }
   if (stage.value === 'scan') { back(); return }
   modal.value.close()
   emit('close')
@@ -219,6 +250,19 @@ async function sendBatch(batch, destination, prev, retry) {
   stage.value = 'result'
   sync()
 }
+async function retryDownload() {
+  if (!inspected.value || repairBusy.value) return
+  repairBusy.value = true
+  notice.value = '正在恢复下载链接并重新提交…'
+  try {
+    const ok = await retryRepair(inspected.value)
+    notice.value = ok ? '已重新提交，下载完成后会自动清理本次临时转存和重试任务。' : '修复未完成，请查看上方原因。'
+  } catch (error) {
+    notice.value = error?.message || '修复未完成'
+  } finally {
+    repairBusy.value = false
+  }
+}
 async function remove(row) {
   toggle(row)
   await nextTick()
@@ -242,8 +286,10 @@ watch([stage, settings, inspected], async () => {
 onMounted(() => {
   modal.value.showModal()
   check()
+  refreshQuota()
+  quotaTimer = setInterval(() => { if (!document.hidden) refreshQuota(true) }, 30000)
 })
-onUnmounted(() => { stopping.value = true; generation++; checkId++ })
+onUnmounted(() => { stopping.value = true; generation++; checkId++; quotaRun++; clearInterval(quotaTimer) })
 </script>
 
 <template>
@@ -258,9 +304,22 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
         <h3>{{ inspected.name }}</h3>
         <p>{{ size(inspected.size) }}</p>
         <template v-if="details.record">
-          <p>{{ {push:'推送时间',sync:'同步识别时间',manual:'确认时间'}[details.record.origin] }} · {{ new Date(details.record.at).toLocaleString() }}</p>
+          <p>{{ {push:'推送时间',accepted:'推送时间',sync:'同步识别时间',manual:'确认时间'}[details.record.origin] || '记录时间' }} · {{ new Date(details.record.at).toLocaleString() }}</p>
           <p>{{ details.record.path }}</p>
           <p v-if="details.record.gid">GID · {{ details.record.gid }}</p>
+          <template v-if="details.record.repair">
+            <p v-if="details.record.repair.state" class="pp-alert">
+              {{ {repairing:'正在自动修复',retried:'已自动重试',failed:'自动修复未完成',cleaned:'下载完成并已清理'}[details.record.repair.state] || '自动修复' }}
+              <template v-if="details.record.repair.message"> · {{ details.record.repair.message }}</template>
+            </p>
+            <p v-if="details.record.repair.cleanupError" class="pp-alert">{{ details.record.repair.cleanupError }}（将自动重试清理）</p>
+            <button v-if="details.record.repair.state === 'failed'" class="pp-secondary" :disabled="repairBusy" @click="retryDownload">
+              {{ repairBusy ? '正在重试…' : '重试修复' }}
+            </button>
+            <p v-if="details.record.repair.state === 'failed' && details.record.repair.uncertain" class="pp-note">
+              上次提交未收到回执，继续重试可能生成重复任务。请先到下载器核对，或确认后再重试。
+            </p>
+          </template>
         </template>
         <template v-if="needsCheck(details.state)">
           <p class="pp-alert">请先核对 Aria2 任务。未确认前不会再次推送。</p>
@@ -276,15 +335,40 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
     <template v-else>
       <header class="pp-bar">
         <span class="pp-brand"><Icon name="cloud" :size="23"/></span>
-        <h2 tabindex="-1">推送到 Aria2</h2>
+        <h2 tabindex="-1">推送到 {{ downloader }}</h2>
         <button class="pp-state" :class="{ ready: connection === '已连接' }" :disabled="checking || stage === 'sending'" title="重新测试连接" @click="check">
           <i/>{{ connection }}
         </button>
-        <button class="pp-icon" aria-label="Aria2 设置" title="Aria2 设置" :disabled="checking || stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings" /></button>
+        <button class="pp-icon" :aria-label="downloader + ' 设置'" :title="downloader + ' 设置'" :disabled="checking || stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings" /></button>
         <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="checking || stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
       </header>
       <p v-if="storageNote" class="pp-alert">{{ storageNote }}</p>
-      <p v-if="offline && config.host" class="pp-alert">无法同步 Aria2，当前显示本地记录。<button class="pp-link" @click="sync">重试同步</button></p>
+      <p v-if="offline && config.host" class="pp-alert">无法同步下载器，当前显示本地记录。<button class="pp-link" @click="sync">重试同步</button></p>
+      <section v-if="stage === 'pick'" class="pp-quota" aria-label="PikPak 账号额度">
+        <div class="pp-quota-row">
+          <span class="pp-quota-title">账号额度</span>
+          <span class="pp-quota-item" title="PikPak 传输额度按自然月统计">
+            本月传输 <b v-if="quota.transfer">{{ size(quota.transfer.used) }} / {{ size(quota.transfer.limit) }}</b>
+            <b v-else>{{ quota.loading ? '读取中…' : '—' }}</b>
+            <progress v-if="quotaTransferPercent != null" :value="quotaTransferPercent" max="100" aria-label="本月传输额度已用比例"/>
+          </span>
+          <span class="pp-quota-item" title="当前网盘已用空间，不是流量">
+            网盘空间 <b v-if="quota.space">{{ size(quota.space.used) }} / {{ size(quota.space.limit) }}</b>
+            <b v-else>{{ quota.loading ? '读取中…' : '—' }}</b>
+          </span>
+          <span class="pp-quota-item pp-quota-today" title="PikPak 未提供按日下载/转存用量接口">
+            今日 <b>接口未提供</b>
+          </span>
+          <button class="pp-link pp-quota-refresh" :disabled="quota.loading" @click="refreshQuota(false)">
+            {{ quota.loading ? '刷新中' : '刷新额度' }}
+          </button>
+        </div>
+        <p v-if="quota.error" class="pp-quota-error">{{ quota.error }}</p>
+        <p v-else class="pp-quota-note">
+          传输额度为自然月口径；今日下载/转存没有可用的官方按日数据，不能由月用量推算。
+          <template v-if="quota.updatedAt"> · {{ quota.updatedAt }} 更新</template>
+        </p>
+      </section>
       <template v-if="stage === 'pick'">
         <div class="pp-tools">
           <div class="pp-tabs">
@@ -317,7 +401,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
           <template v-for="(label, id) in groups" :key="id">
             <button v-if="!['folder','failed','partial'].includes(id) || counters[id] || tab === id" :aria-pressed="tab === id" @click="tab = id">{{ label }} {{ counters[id] }}</button>
           </template>
-          <button class="pp-sync" :disabled="syncing || !config.host" :title="syncTime ? '上次同步 ' + syncTime : '同步任务和历史记录'" @click="sync"><Icon name="refresh" :size="14"/>{{ syncing ? '同步中' : '同步 Aria2' }}</button>
+          <button class="pp-sync" :disabled="syncing || !config.host" :title="syncTime ? '上次同步 ' + syncTime : '同步任务和历史记录'" @click="sync"><Icon name="refresh" :size="14"/>{{ syncing ? '同步中' : '同步 ' + downloader }}</button>
         </nav>
         <div class="pp-options">
           <label v-if="view === 'directory'"><input type="checkbox" :checked="all" :indeterminate="checked > 0 && !all" :disabled="!visible.length" @change="toggleAll">
@@ -383,7 +467,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
         <div class="pp-heading" role="status"><h3>提交结果</h3>
           <span>已接收 {{ result.accepted }} · 失败 {{ result.failed.length }} · 待核对 {{ result.uncertain.length }}<template v-if="result.unsent.length"> · 未发送 {{ result.unsent.length }}</template></span>
         </div>
-        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入 Aria2，实际下载进度请在下载器中查看。' }}</p>
+        <p class="pp-note">{{ retryRows.length ? '只处理勾选项。「检查链接」仅请求 PikPak，不会添加下载任务。' : '已接收表示任务已加入下载器，实际下载进度请在下载器中查看。' }}</p>
         <BatchFilter v-if="retryRows.length" :selection="retrySelection" retry :checking="checking" @check="checkLinks"/>
         <div class="pp-scroll">
           <div v-for="f in retryRows" :key="f.id" class="pp-row" :class="{ 'pp-skipped': !retrySelection.checked(f) }">
@@ -395,13 +479,13 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
             <span v-else-if="checks.has(f.id)" :class="checks.get(f.id) === '可获取链接' ? 'pp-ok' : 'pp-danger'" :title="f.reason">{{ checks.get(f.id) }}</span>
             <span v-else :class="f.reason ? 'pp-danger' : 'pp-new'">{{ f.reason || '未发送' }}</span>
           </div>
-          <p v-if="result.uncertain.length" class="pp-alert">部分请求未收到回执，请先到 Aria2 核对，以免重复提交。</p>
+          <p v-if="result.uncertain.length" class="pp-alert">部分请求未收到回执，请先到下载器核对，以免重复提交。</p>
           <div v-for="f in result.uncertain" :key="f.id" class="pp-row"><span class="pp-name" :title="f.name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
           <div v-if="!retryRows.length && !result.uncertain.length" class="pp-empty"><Icon name="check" :size="36"/>所有任务均已接收</div>
         </div>
       </div>
       <div v-else class="pp-empty" role="status">
-        <h3>{{ stage === 'scan' ? '正在扫描目录' : '正在提交到 Aria2' }}</h3>
+        <h3>{{ stage === 'scan' ? '正在扫描目录' : '正在提交到 ' + downloader }}</h3>
         <template v-if="stage === 'scan'">已扫描 {{ progress.scanned }} 个文件夹，找到 {{ progress.found }} 个文件<span class="pp-name">{{ progress.name }}</span></template>
         <template v-else><progress :value="percentage" max="100"/>{{ percentage }}% · 已接收 {{ progress.accepted }} · 失败 {{ progress.failed }} · 待核对 {{ progress.uncertain }}</template>
       </div>
@@ -409,7 +493,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
       <footer class="pp-foot">
         <div class="pp-summary">
           <strong v-if="stage === 'pick'">已选 {{ selected.size }} 项 <span v-if="selected.size">· {{ estimateLabel }}</span></strong>
-          <span class="pp-target" :title="config.path"><Icon name="drive" :size="15"/>{{ config.path || 'Aria2 默认目录' }}</span>
+          <span class="pp-target" :title="config.path"><Icon name="drive" :size="15"/>{{ config.path || downloader + ' 默认目录' }}</span>
         </div>
         <button v-if="stage === 'pick'" class="pp-primary" :disabled="!selected.size || !!missing" @click="prepare">下一步 <Icon name="next" :size="16"/></button>
         <button v-else-if="stage === 'scan'" class="pp-secondary" @click="back">取消扫描</button>
@@ -417,7 +501,7 @@ onUnmounted(() => { stopping.value = true; generation++; checkId++ })
           <button v-if="plan.failed.length" class="pp-primary" @click="prepare">重新扫描</button>
           <button v-else-if="!batchPlan.send.length" class="pp-secondary" @click="back">返回选择</button>
           <button v-else-if="!selection.items.length" class="pp-primary" disabled>未选择文件</button>
-          <button v-else-if="!config.host" class="pp-primary" @click="settings = true">配置 Aria2</button>
+          <button v-else-if="!config.host" class="pp-primary" @click="settings = true">配置下载器</button>
           <button v-else class="pp-primary" @click="submit()"><Icon name="send" :size="16"/>推送 {{ selection.items.length }} 个文件</button>
         </template>
         <button v-else-if="stage === 'sending'" class="pp-secondary" :disabled="stopping" @click="stopping = true">{{ stopping ? '等待在途请求结束' : '停止后续推送' }}</button>

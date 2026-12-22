@@ -1,4 +1,5 @@
 import { safePart } from './queue.js'
+import { pickDownloadLink } from './downloadLink.js'
 
 export function fileOptions(item, config) {
   const options = {}
@@ -20,14 +21,18 @@ export function fileOptions(item, config) {
 
 export async function resolveLink(id, fetchLink) {
   const info = await fetchLink(id)
-  const link = info?.web_content_link
-  if (!/^https?:\/\//i.test(link)) throw new Error('未获取到下载链接')
+  const link = pickDownloadLink(info)
+  if (!link) throw new Error('未获取到下载链接')
   return link
 }
 
-export async function submitFile(item, config, fetchLink, rpc) {
+export async function submitFile(item, config, fetchLink, rpc, onFetched) {
   const options = fileOptions(item, config)
-  const link = await resolveLink(item.id, fetchLink)
+  const link = await resolveLink(item.id, async id => {
+    const info = await fetchLink(id)
+    if (onFetched) await onFetched(info)
+    return info
+  })
   let response
   try {
     response = await rpc(config, 'aria2.addUri', [[link], options])

@@ -91,3 +91,35 @@ test('本地写入异常不把已接收的 RPC 回执计为失败项', async t =
   await api.sync()
   assert.equal(api.status(file('a')).label,'已推送')
 })
+
+test('临时转存副本编号随历史保存，下载完成后交给清理流程', async t => {
+  const {service,mount}=setup(t)
+  let cleaned
+  service.send=async row=>({gid:'gid-'+row.id,ownId:'own-'+row.id})
+  service.recover=async()=>false
+  service.cleanup=async record=>{cleaned=record}
+  const api=await mount()
+  assert.equal(await api.send(file('a'),config),'gid-a')
+  assert.equal(api.status(file('a')).record.repair.ownId,'own-a')
+  service.tasks=async()=>new Map([['gid-a',{gid:'gid-a',status:'complete',size:100}]])
+  await api.sync()
+  assert.equal(cleaned.repair.ownId,'own-a')
+  assert.equal(api.status(file('a')).label,'已完成')
+})
+
+test('RPC 回执不明时仍保留临时副本编号，人工核对任务后可清理', async t => {
+  const {service,mount}=setup(t)
+  let cleaned
+  service.send=async()=>{throw Object.assign(new Error('timeout'),{uncertain:true,ownId:'own-a'})}
+  service.recover=async()=>false
+  service.cleanup=async record=>{cleaned=record}
+  const api=await mount()
+  assert.equal(await api.send(file('a'),config),undefined)
+  assert.equal(api.status(file('a')).label,'待核对')
+  assert.equal(api.status(file('a')).record.repair.ownId,'own-a')
+  api.mark(file('a'),{gid:'gid-a',status:'active'})
+  assert.equal(api.status(file('a')).record.repair.gids[0],'gid-a')
+  service.tasks=async()=>new Map([['gid-a',{gid:'gid-a',status:'complete',size:100}]])
+  await api.sync()
+  assert.equal(cleaned.repair.ownId,'own-a')
+})

@@ -20,7 +20,9 @@ export default defineConfig({
         license: 'MIT',
         runAt: 'document-start',
         name: 'pikpak助手plus',
-        description: 'pikpak网盘助手的增强版，搭配代理可实现直连下载，支持推送文件夹到aria2中!'
+        description: 'PikPak 网盘助手增强版：分享直链推送、Aria2/Motrix/MDM、受限分享转存取链、416 自动修复与账号额度展示',
+        updateURL: 'https://github.com/AappEEEE/pikpakHelpr-plus/releases/latest/download/pikpakhelperplus.user.js',
+        downloadURL: 'https://github.com/AappEEEE/pikpakHelpr-plus/releases/latest/download/pikpakhelperplus.user.js'
       },
       build: {
         externalGlobals: {

@@ -1,6 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { isFolder } from '../utils/queue.js'
 import { describe, folderStatus, historyScope, isSent, needsCheck, reconcile, recordFor, retryable } from '../utils/history.js'
+import { needsCleanup, shouldAutoRepair } from '../utils/recovery.js'
 
 export function useHistory(source, service, config, stage, rows, chosen, trail) {
   const { readHistory, saveHistory, canPersist } = service.storage
@@ -30,6 +31,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
   })
   let serial = 0, cacheRun = 0, pending, disposed = false
   const ignored = new Set()
+  const repairing = new Set()
 
   function reload() {
     if (!key.value || warning.value) return
@@ -55,6 +57,93 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     commit(result.changes)
   }
 
+  async function repairRecord(record, live, manual = false) {
+    if (!service.recover || repairing.has(record.id) || !record.gid) return false
+    if (!manual && !shouldAutoRepair(record, live)) return false
+    repairing.add(record.id)
+    if (!record.sourceKind) {
+      const kind = String(owner.value).startsWith('share:') ? 'share' : 'drive'
+      record = { ...record, sourceKind: kind, shareId: kind === 'share' ? String(owner.value).slice(6) : '' }
+    }
+    const prior = record.repair || {}
+    const repair = {
+      ...prior,
+      state: 'repairing',
+      message: '正在恢复下载链接',
+      at: Date.now(), updatedAt: Date.now(), forGid: record.gid,
+      gids: [...new Set([...(prior.gids || []), record.gid].filter(Boolean))]
+    }
+    commit(new Map([[record.id, { ...record, repair }]]))
+    try {
+      const result = await service.recover({ ...record, repair }, config.value, async patch => {
+        reload()
+        const current = records.value.get(record.id) || record
+        commit(new Map([[record.id, {
+          ...current,
+          repair: { ...current.repair, ...patch, updatedAt: Date.now() }
+        }]]))
+      })
+      reload()
+      const current = records.value.get(record.id) || record
+      const gids = [...new Set([...(current.repair?.gids || []), record.gid].filter(Boolean))]
+      commit(new Map([[record.id, {
+        ...current, gid: result.gid, status: 'accepted',
+        repair: {
+          ...current.repair, ...result, state: 'retried', forGid: result.gid,
+          message: '已重新提交，等待下载完成', at: Date.now(), updatedAt: Date.now(), gids, nextGid: ''
+        }
+      }]]))
+      return true
+    } catch (error) {
+      reload()
+      const current = records.value.get(record.id) || record
+      const gids = [...new Set([...(current.repair?.gids || []), record.gid].filter(Boolean))]
+      commit(new Map([[record.id, {
+        ...current,
+        repair: {
+          ...current.repair, state: 'failed', forGid: current.gid, gids,
+          message: error?.message || '自动修复未完成，请手动重试', uncertain: !!error?.uncertain,
+          at: Date.now(), updatedAt: Date.now()
+        }
+      }]]))
+      return false
+    } finally {
+      repairing.delete(record.id)
+    }
+  }
+
+  async function cleanRecord(record, task, stale) {
+    if (!service.cleanup || !needsCleanup(record, task)) return
+    commit(new Map([[record.id, {
+      ...record,
+      repair: { ...record.repair, cleanupTriedAt: Date.now() }
+    }]]))
+    try {
+      await service.cleanup(record, config.value)
+      if (stale()) return
+      reload()
+      const current = records.value.get(record.id) || record
+      commit(new Map([[record.id, {
+        ...current,
+        repair: {
+          ...current.repair, state: 'cleaned', cleanupDoneAt: Date.now(), cleanupError: '',
+          message: '下载完成，临时转存和重试任务已清理', updatedAt: Date.now()
+        }
+      }]]))
+    } catch (error) {
+      if (stale()) return
+      reload()
+      const current = records.value.get(record.id) || record
+      commit(new Map([[record.id, {
+        ...current,
+        repair: {
+          ...current.repair, cleanupError: error?.message || '清理任务未确认',
+          cleanupTriedAt: Date.now(), updatedAt: Date.now()
+        }
+      }]]))
+    }
+  }
+
   function sync() {
     if (!config.value.host || disposed) return
     if (pending) return pending
@@ -68,6 +157,23 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
         tasks.value = incoming
         offline.value = false
         match()
+        if (service.recover) {
+          let repaired = 0
+          for (const record of [...records.value.values()]) {
+            if (stale()) return
+            if (await repairRecord(record, tasks.value.get(record.gid))) repaired++
+          }
+          if (repaired && !stale()) {
+            const refreshed = await service.tasks(config.value, stale)
+            if (stale()) return
+            tasks.value = refreshed
+            match()
+          }
+          for (const record of [...records.value.values()]) {
+            if (stale()) return
+            await cleanRecord(record, tasks.value.get(record.gid), stale)
+          }
+        }
         syncTime.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
       } catch {
         if (!stale()) offline.value = true
@@ -113,7 +219,7 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     members.value = next
   })
   const interval = setInterval(() => {
-    if (!document.hidden && stage.value === 'pick' && !offline.value) sync()
+    if (!document.hidden && !['scan', 'sending'].includes(stage.value) && !offline.value) sync()
   }, 10000)
   onScopeDispose(() => { disposed = true; clearInterval(interval) })
 
@@ -181,7 +287,14 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
       match()
       return
     }
+    const previous = records.value.get(row.id)
     const record = recordFor(row, config.value, task?.gid || '', task?.status || 'accepted', 'manual', task?.path)
+    if (previous?.repair?.ownId && task?.gid) {
+      record.repair = {
+        state: 'restored', ownId: previous.repair.ownId, gids: [task.gid], forGid: task.gid,
+        message: '已核对任务，保留临时副本以等待完成后清理'
+      }
+    }
     commit(new Map([[row.id, record]]))
     ignored.delete(row.id)
     match()
@@ -192,15 +305,26 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     candidates.value = new Map(candidates.value)
   }
   async function send(row, destination) {
-    let gid
-    try { gid = await service.send(row, destination) }
+    let result, ownId = ''
+    try { result = await service.send(row, destination) }
     catch (e) {
       if (!e.uncertain) throw e
+      ownId = e.ownId || ''
     }
+    const gid = typeof result === 'string' ? result : result?.gid
+    ownId = typeof result === 'object' ? result?.ownId || ownId : ownId
     // 先保留 RPC 回执。存储失败不会把已接收的任务误列为可重试。
     reload()
     ignored.delete(row.id)
     const record = recordFor(row, destination, gid || '', gid ? 'accepted' : 'uncertain')
+    record.sourceKind = String(owner.value).startsWith('share:') ? 'share' : 'drive'
+    record.shareId = record.sourceKind === 'share' ? String(owner.value).slice(6) : ''
+    if (ownId) {
+      record.repair = {
+        state: 'restored', ownId, gids: gid ? [gid] : [], forGid: gid || '',
+        message: '分享未返回直链，已转存临时副本并开始下载', at: Date.now(), updatedAt: Date.now()
+      }
+    }
     const trailIds = trail.value.map(p => p.id).filter(id => id && id !== 'recent')
     if (trailIds.includes(row.parent_id)) {
       record.parents = [...new Set([...record.parents, ...trailIds.slice(0, trailIds.indexOf(row.parent_id) + 1)])]
@@ -208,5 +332,13 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
     commit(new Map([[row.id, record]]))
     return gid
   }
-  return { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key }
+  async function retryRepair(row) {
+    reload()
+    const record = records.value.get(row?.id)
+    if (!record?.gid) return false
+    const ok = await repairRecord(record, tasks.value.get(record.gid), true)
+    if (ok && !pending) await sync()
+    return ok
+  }
+  return { status, category, remember, sync, syncing, syncTime, offline, storageNote, mark, allow, send, key, retryRepair }
 }

@@ -40,13 +40,14 @@ export function taskSummary(task, sources) {
   const source = identities.size === 1 ? [...identities][0] : undefined
   return {
     gid: task.gid, status: task.status, size: Number(task.totalLength || file?.length),
-    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: pikpak && identities.size <= 1, source
+    done: Number(task.completedLength), path, name: path.split('/').pop(), pikpak: pikpak && identities.size <= 1, source,
+    errorCode: task.errorCode || '', errorMessage: task.errorMessage || ''
   }
 }
 
 export async function readTasks(call, cancelled = () => false) {
   const sources = new Map()
-  const keys = ['gid', 'status', 'totalLength', 'completedLength', 'files']
+  const keys = ['gid', 'status', 'totalLength', 'completedLength', 'files', 'errorCode', 'errorMessage']
   const read = async (method, args) => {
     const response = await call('aria2.' + method, [...args, keys])
     if (!Array.isArray(response?.result)) throw new Error('读取 Aria2 任务失败')
@@ -70,12 +71,14 @@ export async function readTasks(call, cancelled = () => false) {
 
 export function recordFor(row, config, gid, status, origin = 'push', path = '') {
   const options = fileOptions({ name: row.name, path: Array.isArray(row.path) ? row.path : [] }, { path: config.path, params: '' })
-  return {
+  const record = {
     id: row.id, name: row.name, size: Number(row.size) || 0,
     parents: [...new Set([...(row.parents || []), row.parent_id].filter(Boolean))],
     path: path || [norm(options.dir), options.out].filter(Boolean).join('/'),
     gid, status, origin, at: Date.now()
   }
+  if (options.dir) record.dir = options.dir
+  return record
 }
 
 export function describe(record, tasks, offline = false) {
@@ -83,6 +86,10 @@ export function describe(record, tasks, offline = false) {
   let state = live?.status || record?.status || 'new'
   if (!live && ['active','waiting','paused'].includes(state)) state = 'accepted'
   let label = labels[state] || '已推送'
+  const repair = record?.repair
+  if (repair?.state === 'repairing') label = '正在自动修复链接'
+  else if (state === 'error' && repair?.state === 'failed') label = '下载失败 · 自动修复未完成'
+  else if (state === 'complete' && repair?.cleanupError) label = '已完成 · 待清理任务'
   if (state === 'active' && live?.size > 0) label += ' ' + Math.min(99, Math.floor(100 * live.done / live.size)) + '%'
   if (offline && live) label += ' · 上次'
   return { state, label, record }
