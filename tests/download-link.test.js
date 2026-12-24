@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  validHttpUrl, findDownloadLink, extractDownloadLink, isHttp416,
+  validHttpUrl, findDownloadLink, extractDownloadLink,
   classifyDriveTask, driveTaskError, pickRestoredFile, readRestoreOwnId,
   readRestorePayload, readRestoreTaskId, buildShareRestorePayload
 } from '../src/utils/downloadLink.js'
@@ -67,16 +67,6 @@ test('跳过非 HTTP(S) 的脏字段并选择首个可信的原始/下载链接'
     }
   }
   assert.equal(extractDownloadLink(payload), 'https://dl.example/original?sign=f')
-})
-
-test('只有明确 error 且错误码或错误文本指向 416 才触发恢复', () => {
-  assert.equal(isHttp416({ status: 'error', errorCode: '416' }), true)
-  assert.equal(isHttp416({ status: 'error', errorCode: '22', errorMessage: 'HTTP response header was bad or unexpected: 416' }), true)
-  assert.equal(isHttp416({ status: 'error', errorMessage: 'Range Not Satisfiable' }), true)
-  assert.equal(isHttp416({ status: 'error', errorCode: '22', errorMessage: 'HTTP 403 Forbidden' }), false)
-  assert.equal(isHttp416({ status: 'active', errorMessage: 'HTTP 416' }), false)
-  assert.equal(isHttp416({ status: 'error', errorCode: '4160' }), false)
-  assert.equal(isHttp416(null), false)
 })
 
 test('真实 PHASE_TYPE_* 任务状态可正确分类', () => {

@@ -28,7 +28,7 @@ const stage = ref('pick')
 const settings = ref(false)
 const showRecovery = ref(false)
 const config = ref(service.config())
-// 历史只用于后台 416 修复、清理临时副本，以及串行转存时等待空间释放，不再作为界面推送门槛。
+// 历史只用于显示后台失败恢复、清理临时副本，以及串行转存时等待空间释放，不再作为界面推送门槛。
 const { status, send, sync } = useHistory(source, service, config, stage, rows, chosen, trail)
 const downloader = computed(() => downloaderName(config.value.downloader))
 const connection = ref('')
@@ -487,15 +487,15 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
         <button class="pp-icon" :aria-label="downloader + ' 设置'" :title="downloader + ' 设置'" :disabled="checking || stage === 'sending' || stage === 'scan'" @click="settings = true"><Icon name="settings"/></button>
         <button class="pp-icon" aria-label="关闭" title="关闭" :disabled="checking || stage === 'sending'" @click="dismiss"><Icon name="close" :size="21"/></button>
       </header>
-      <aside v-if="showRecovery" class="pp-recovery-panel" aria-label="416 自动恢复步骤日志">
+      <aside v-if="showRecovery" class="pp-recovery-panel" aria-label="自动恢复步骤日志">
         <div class="pp-recovery-head">
-          <h3>416 自动恢复 · 步骤日志</h3>
+          <h3>自动恢复 · 步骤日志</h3>
           <span>{{ recoverySummary }}</span>
           <button class="pp-link pp-clear-logs" :disabled="!recoveryLogs.length || !service.recovery?.clearLogs"
             title="只清除日志记录，不取消恢复任务，也不删除网盘文件" @click="clearRecoveryLogs">清除日志</button>
           <button class="pp-link" @click="showRecovery = false">返回下载助手</button>
         </div>
-        <p class="pp-note">自动流程仅清理带本任务独立副本编号的临时文件；清理前回收站非空或状态未知时绝不整桶清空，达到重试上限即停并保留现场。需要停止单个问题时点该任务的“放弃任务”：只取消关联的活动下载并回收本任务临时对象，不影响其它任务。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
+        <p class="pp-note">Aria2 明确报告下载失败时，不论错误类型（包括 HTTP 416），只为当前分享文件自动尝试一次完整恢复：临时转存 → 个人云盘取链 → 重推。本次流程的任一步失败或恢复后的下载再次失败，都不会自动进行第二轮，临时对象按规则回收；网络波动造成的失败可在结果页手动重试。自动流程仅清理带本任务独立编号的临时目录/副本，清理前回收站非空或状态未知时绝不整桶清空。需要停止单个问题时点该任务的“放弃任务”：只取消关联的活动下载并回收本任务临时对象，不影响其它任务。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
         <div class="pp-scroll pp-recovery-list">
           <div v-if="!recoveryJobs.length && !recoveryLogs.length" class="pp-empty">暂无自动恢复任务或日志</div>
           <template v-if="recoveryJobs.length">
@@ -597,7 +597,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
         <div v-if="!plan.failed.length" class="pp-options pp-review"><span>共 {{ plan.items.length }} 个文件 · 已选 {{ selection.items.length }} 个<template v-if="selection.items.length < plan.items.length"> · 取消勾选 {{ plan.items.length - selection.items.length }} 个</template></span></div>
         <div v-if="suggestions && plan.items.length" class="pp-smart-info"><strong><Icon name="sparkle" :size="16"/>智能选片</strong><span title="排除非视频、疑似推广和小于 100 MB 的文件，再按同目录大小与分集、分段名称判断">{{ selection.bulk.length ? '按目录推荐 ' + selection.bulk.length + ' 个视频，可手动改选' : '没有推荐项，可手动勾选' }}</span><button class="pp-link" :aria-pressed="onlyPicked" @click="onlyPicked = !onlyPicked">{{ onlyPicked ? '显示全部' : '只看已选' }} ({{ onlyPicked ? plan.items.length : selection.items.length }})</button></div>
         <BatchFilter v-if="!plan.failed.length && plan.items.length" :selection="selection"/>
-        <p v-if="sharePage && !plan.failed.length && plan.items.length" class="pp-note pp-temp-note"><b>直链优先：</b>登录和匿名都先抓取分享直链，不预先转存。仅当 Aria2 报 HTTP 416 时自动转存本次文件并重试；其他推送失败也可在结果页点“用临时转存重试”。</p>
+        <p v-if="sharePage && !plan.failed.length && plan.items.length" class="pp-note pp-temp-note"><b>直链优先：</b>登录和匿名都先抓取分享直链，不预先转存。推送成功后若 Aria2 明确报告下载失败（不论错误类型，包括 HTTP 416、403 或 No URI available），后台会自动临时转存一次、改用个人云盘直链并重推一次；恢复后仍失败就停止自动重试并回收临时文件。结果页仍可手动“用临时转存重试”。</p>
         <p v-if="plan.skipped" class="pp-note">筛选已排除 {{ plan.skipped }} 个文件</p>
         <div class="pp-scroll">
           <div v-for="f in plan.failed" :key="f.name" class="pp-row"><span class="pp-name">{{ f.name }}</span><span class="pp-danger">{{ f.reason }}</span></div>
@@ -615,7 +615,7 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
       </div>
       <div v-else-if="stage === 'result'" class="pp-body">
         <div class="pp-heading" role="status"><h3>提交结果</h3><span>推送成功 {{ result.succeeded.length }} · 推送失败 {{ result.failed.length }}<template v-if="result.unsent.length"> · 尚未提交 {{ result.unsent.length }}</template><template v-if="directSubmittedCount"> · 直链 {{ directSubmittedCount }}</template><template v-if="tempSubmittedCount"> · 临时转存 {{ tempSubmittedCount }}</template></span></div>
-        <p class="pp-note">直链下载遇到 HTTP 416 时会自动转存本次文件并用个人云盘直链重试；其他失败项也可手动“用临时转存重试”。完成后只回收本次任务创建的临时目录和文件，不会清空或删除网盘原有文件。</p>
+        <p class="pp-note">直链任务被 Aria2 报告下载失败时，不论错误原因都会自动临时转存一次并重新推送一次；恢复后的任务仍失败不再自动重试；尚未提交或推送失败的项目可手动“用临时转存重试”。下载完成或确认失败后会按规则回收本次任务创建的临时目录和文件；回收站有其它内容时只精确清理本次对象，不会删除网盘原有文件。</p>
         <div v-if="sharePage && (batch.active || failedVideos.length)" class="pp-temp-batch">
           <div class="pp-temp-batch-text">
             <strong v-if="batch.active">批量临时转存 {{ batch.index }}/{{ batch.total }}<template v-if="batch.waiting"> · 等待清理临时副本</template><template v-else> · 正在处理</template></strong>

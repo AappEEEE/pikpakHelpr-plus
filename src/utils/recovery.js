@@ -1,10 +1,12 @@
 import { LOG_LABELS, redactLog } from './log.js'
-import { isHttp416, validHttpUrl } from './downloadLink.js'
+import { validHttpUrl } from './downloadLink.js'
 
 export const RECOVERY_LIMITS = Object.freeze({
-  restore: 3,
-  link: 3,
-  repush: 3,
+  // 一次自动恢复 = 转存一次 + 取链一次 + 重推一次。任何一步失败都不再自动重来；
+  // 下载完成后仍可能遇到短暂的云盘波动，因此独立的对象清理保留三次机会。
+  restore: 1,
+  link: 1,
+  repush: 1,
   cleanup: 3,
   missing: 3,
   trashPolls: 4,
@@ -230,7 +232,7 @@ export function createRecoveryManager(dependencies) {
       if (forceRestore) {
         recordLog(job.id, 'restore', '收到显式临时转存请求；将按“独占目录 → 转存 → 个人云盘取链 → 重推 → 下载完成后清理”执行', 'info')
       } else {
-        recordLog(job.id, 'push', `已登记直链任务 GID=${shortId(gid)}，开始监控 HTTP 416`, 'info')
+        recordLog(job.id, 'push', `已登记直链任务 GID=${shortId(gid)}，下载失败时自动尝试一次临时转存`, 'info')
       }
       return job
     } catch (error) {
@@ -336,7 +338,7 @@ export function createRecoveryManager(dependencies) {
         ? `下载已完成，开始清理${label}（仅限本任务创建的独立对象）`
         : reason === 'abandoned'
           ? `用户已放弃任务，开始回收${label}（仅限本任务创建的独立对象）`
-        : '恢复下载已终止：' + (detail || '下载器返回非 416 错误') + `；开始回收${label}`,
+        : '恢复下载已终止：' + (detail || '下载器报告下载失败') + `；开始回收${label}`,
       reason === 'complete' || reason === 'abandoned' ? 'info' : 'warn'
     )
     const updated = updateJob(job.id, {
@@ -582,11 +584,18 @@ export function createRecoveryManager(dependencies) {
   async function runRestore(job, config) {
     const attempt = (job.restoreAttempts || 0) + 1
     if (attempt > limits.restore) {
-      const limitMessage = `Aria2 返回 HTTP 416，但临时转存重试已达上限 ${limits.restore} 次，已停止自动操作`
+      const limitMessage = `临时转存尝试已达上限 ${limits.restore} 次，已停止自动恢复`
       return cleanupTargetOf(job) ? beginCleanup(job, 'failed', limitMessage) : fail(job, limitMessage, 'restore')
     }
+    const trigger = job.lastError || ''
     job = updateJob(job.id, { phase: 'restoring', restoreAttempts: attempt, nextAt: 0, lastError: '' }) || job
-    recordLog(job.id, 'restore', `检测到 HTTP 416；开始第 ${attempt}/${limits.restore} 次临时转存（仅转存当前分享文件）`, 'warn')
+    recordLog(
+      job.id, 'restore',
+      trigger
+        ? `${trigger}；开始第 ${attempt}/${limits.restore} 次临时转存（仅转存当前分享文件，本次流程不自动重试）`
+        : `开始第 ${attempt}/${limits.restore} 次临时转存（仅转存当前分享文件）`,
+      'warn'
+    )
 
     // 转存前先创建本次任务独占的临时目录，并立即持久化它的独立编号。
     // 这样即使后续取链、推送或下载失败，也能只回收本次任务创建的对象。
@@ -693,23 +702,16 @@ export function createRecoveryManager(dependencies) {
       return beginCleanup(job, 'complete')
     }
     if (status === 'error') {
-      if (isHttp416(task)) {
-        if (job.phase === 'watching') return runRestore(job, config)
-        if ((job.repushAttempts || 0) >= limits.repush) {
-          return beginCleanup(job, 'failed', `恢复后的任务仍返回 HTTP 416，且重推已达上限 ${limits.repush} 次`)
-        }
-        recordLog(job.id, 'push', `恢复任务再次返回 HTTP 416（已重推 ${job.repushAttempts}/${limits.repush} 次）；刷新个人云盘直链后重试`, 'warn')
-        const refreshed = updateJob(job.id, {
-          phase: 'repush_pending', linkAttempts: 0, nextAt: 0, lastError: '恢复任务仍返回 HTTP 416'
-        }) || job
-        return runRepush(refreshed, config)
-      }
       const message = task.errorMessage || ('Aria2 errorCode=' + (task.errorCode || '未知'))
-      if (job.phase === 'watching') return fail(job, 'Aria2 下载失败，不是 HTTP 416，未触发转存：' + message, 'download')
-      return beginCleanup(job, 'failed', '恢复任务下载失败：' + message)
+      if (job.phase === 'watching') {
+        // 不尝试判断错误是否值得恢复：直链可能以任何 Aria2 错误中止。每次自动恢复只有这一次机会。
+        job = updateJob(job.id, { lastError: 'Aria2 下载失败：' + message }) || job
+        return runRestore(job, config)
+      }
+      return beginCleanup(job, 'failed', '临时转存后的下载仍然失败（不再自动转存或重推）：' + message)
     }
     if (status === 'removed') {
-      if (job.phase === 'watching') return fail(job, 'Aria2 任务已被移除，未确认下载成功；未触发转存', 'download')
+      if (job.phase === 'watching') return fail(job, 'Aria2 任务已被移除，未确认下载失败或成功；为避免重复下载未触发转存', 'download')
       return beginCleanup(job, 'failed', 'Aria2 恢复任务已被移除，无法确认下载成功')
     }
     return job

@@ -107,7 +107,7 @@ async function prepareRecoveredDownload(h, expectedPhase = 'downloading') {
   return current
 }
 
-test('416 后创建独立目录、转存单文件、云盘取链并重推；完成后只清本次目录并清空原本为空的回收站', async () => {
+test('下载失败后创建独立目录、转存单文件、云盘取链并重推；完成后只清本次目录并清空原本为空的回收站', async () => {
   const h = setup()
   const job = h.register()
   assert.equal(job.phase, 'watching')
@@ -218,18 +218,57 @@ test('回收站有用户原文件且删除目录后残留本次子副本时，�
   )
 })
 
-test('非 416 的 Aria2 错误不转存、不触碰云盘', async () => {
-  const h = setup()
-  h.register()
-  h.tasks.set('gid-direct', { gid: 'gid-direct', status: 'error', errorCode: '22', errorMessage: 'HTTP 403 Forbidden' })
-  await h.manager.sync()
-  assert.equal(h.current().phase, 'failed')
-  assert.equal(h.calls.filter(call => !call.startsWith('listTrash')).length, 0)
-  assert.equal(h.trash.length, 0)
-  assert.equal(h.current().passCodeToken, '')
+test('Aria2 明确报告的任意下载失败都自动临时转存一次并重推一次', async t => {
+  const failures = [
+    ['HTTP 416', error416],
+    ['HTTP 403', { errorCode: '22', errorMessage: 'HTTP 403 Forbidden' }],
+    ['No URI available', { errorCode: '1', errorMessage: 'No URI available.' }],
+    ['只有通用错误码', { errorCode: '29' }]
+  ]
+  for (const [label, failure] of failures) {
+    await t.test(label, async () => {
+      const h = setup()
+      h.register()
+      h.tasks.set('gid-direct', { gid: 'gid-direct', status: 'error', ...failure })
+      await h.manager.sync()
+      const job = h.current()
+      assert.equal(job.phase, 'downloading')
+      assert.equal(job.restoreAttempts, 1)
+      assert.equal(job.linkAttempts, 0)
+      assert.equal(job.repushAttempts, 1)
+      assert.equal(job.containerId, 'folder-own')
+      assert.equal(job.ownId, 'copy-own')
+      assert.equal(job.currentGid, 'gid-restored-1')
+      assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
+      assert.equal(h.calls.filter(call => call === 'startRestore:folder-own:share-file:anc=folder-a,folder-b').length, 1)
+      assert.equal(h.calls.filter(call => call === 'getOwnDownloadLink:copy-own').length, 1)
+      assert.equal(h.calls.filter(call => call === 'pushRecovered:gid-restored-1:copy-own').length, 1)
+      assert.ok(h.logs.some(entry => entry.step === 'restore' &&
+        entry.message.includes(label === '只有通用错误码' ? 'errorCode=29' : failure.errorMessage) &&
+        entry.message.includes('不自动重试')))
+    })
+  }
 })
 
-test('转存持续失败时受恢复重试上限约束，最终回收本次目录并失败退出', async () => {
+test('任务被移除或快照连续缺失不是明确的下载失败，不自动转存', async () => {
+  const removed = setup()
+  removed.register()
+  removed.tasks.set('gid-direct', { gid: 'gid-direct', status: 'removed' })
+  await removed.manager.sync()
+  assert.equal(removed.current().phase, 'failed')
+  assert.match(removed.current().lastError, /为避免重复下载未触发转存/)
+  assert.equal(removed.calls.some(call => /createTempFolder|startRestore|pushRecovered|trashOwn|emptyTrash/.test(call)), false)
+
+  const missing = setup()
+  missing.register()
+  missing.tasks.clear()
+  for (let i = 0; i < RECOVERY_LIMITS.missing; i++) await missing.manager.sync()
+  assert.equal(missing.current().phase, 'failed')
+  assert.equal(missing.current().restoreAttempts, 0)
+  assert.equal(missing.calls.some(call => /createTempFolder|startRestore|pushRecovered|trashOwn|emptyTrash/.test(call)), false)
+})
+
+test('临时转存确定失败只尝试一次，立即回收本次目录并停止', async () => {
   let attempts = 0
   const h = setup({
     startRestore() {
@@ -240,24 +279,25 @@ test('转存持续失败时受恢复重试上限约束，最终回收本次目�
   h.register()
   h.tasks.set('gid-direct', { gid: 'gid-direct', ...error416 })
   await h.manager.sync()
-  assert.equal(h.current().phase, 'restoring')
-  assert.equal(h.current().restoreAttempts, 1)
-  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
-  while (h.current().phase === 'restoring') {
-    h.advance()
-    await h.manager.sync()
-  }
   const failed = h.current()
   assert.equal(attempts, RECOVERY_LIMITS.restore)
+  assert.equal(RECOVERY_LIMITS.restore, 1)
   assert.equal(failed.phase, 'failed')
   assert.equal(failed.tempRemoved, true)
   assert.equal(failed.restoreAttempts, RECOVERY_LIMITS.restore)
-  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1, '重试复用同一个独占目录')
+  assert.equal(failed.ownId, null)
+  assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
+  assert.equal(h.calls.filter(call => call.startsWith('getOwnDownloadLink')).length, 0)
+  assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 0)
   assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
   assert.equal(h.trash.length, 0)
+  assert.equal(h.logs.some(entry => entry.message.includes('稍后重试')), false)
+  const externalCalls = h.calls.slice()
+  h.advance(60_000)
   await h.manager.sync()
   await h.manager.sync()
   assert.equal(attempts, RECOVERY_LIMITS.restore, '终态后不再重试')
+  assert.deepEqual(h.calls, externalCalls)
 })
 
 test('恢复任务结果不确定时停止自动操作，保留目录编号且不误删', async () => {
@@ -290,7 +330,7 @@ test('后台转存任务明确进入 PHASE_TYPE_ERROR 时回收空目录并失�
   assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
 })
 
-test('云盘取链最多重试三次，取链失败会清理临时目录且不影响原文件', async () => {
+test('个人云盘取链失败只尝试一次，立即清理临时目录且不影响原文件', async () => {
   let calls = 0
   const h = setup({
     getOwnDownloadLink() {
@@ -298,22 +338,23 @@ test('云盘取链最多重试三次，取链失败会清理临时目录且不�
       throw new Error('temporarily unavailable')
     }
   })
-  await prepareRecoveredDownload(h, 'repush_pending')
-  assert.equal(h.current().phase, 'repush_pending')
-  assert.equal(h.current().linkAttempts, 1)
-  for (let i = 0; i < RECOVERY_LIMITS.link - 1; i++) {
-    h.advance()
-    await h.manager.sync()
-  }
+  const failed = await prepareRecoveredDownload(h, 'failed')
   assert.equal(calls, RECOVERY_LIMITS.link)
-  assert.equal(h.current().phase, 'failed')
-  assert.equal(h.current().tempRemoved, true)
+  assert.equal(RECOVERY_LIMITS.link, 1)
+  assert.equal(failed.phase, 'failed')
+  assert.equal(failed.linkAttempts, RECOVERY_LIMITS.link)
+  assert.equal(failed.repushAttempts, 0)
+  assert.equal(failed.tempRemoved, true)
   assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 0)
   assert.equal(h.calls.filter(call => call === 'trashOwn:folder-own').length, 1)
   assert.equal(h.calls.some(call => call.includes('share-file') && call.startsWith('trashOwn')), false)
+  assert.equal(h.logs.some(entry => entry.message.includes('稍后重试')), false)
+  h.advance(60_000)
+  await h.manager.sync()
+  assert.equal(calls, RECOVERY_LIMITS.link)
 })
 
-test('每日下载额度耗尽是确定性失败：不空耗三次取链，立即回收本次临时目录并保留明确原因', async () => {
+test('每日下载额度耗尽时不重试取链，立即回收本次临时目录并保留明确原因', async () => {
   const h = setup({
     getOwnDownloadLink() {
       throw readResponse(400, {
@@ -337,7 +378,7 @@ test('每日下载额度耗尽是确定性失败：不空耗三次取链，立�
   assert.equal(h.logs.some(entry => entry.message.includes('稍后重试')), false)
 })
 
-test('重推 Aria2 最多三次，三次确定失败后回收本次目录', async () => {
+test('重推 Aria2 确定失败只尝试一次，随后回收本次目录', async () => {
   let pushes = 0
   const h = setup({
     pushRecovered() {
@@ -345,19 +386,18 @@ test('重推 Aria2 最多三次，三次确定失败后回收本次目录', asyn
       throw new Error('RPC 请求失败')
     }
   })
-  await prepareRecoveredDownload(h, 'repush_pending')
-  assert.equal(h.current().phase, 'repush_pending')
-  assert.equal(h.current().repushAttempts, 1)
-  h.advance()
-  await h.manager.sync()
-  assert.equal(h.current().phase, 'repush_pending')
-  assert.equal(h.current().repushAttempts, 2)
-  h.advance()
+  const failed = await prepareRecoveredDownload(h, 'failed')
+  assert.equal(pushes, RECOVERY_LIMITS.repush)
+  assert.equal(RECOVERY_LIMITS.repush, 1)
+  assert.equal(failed.phase, 'failed')
+  assert.equal(failed.repushAttempts, RECOVERY_LIMITS.repush)
+  assert.equal(failed.tempRemoved, true)
+  assert.equal(h.calls.filter(call => call === 'getOwnDownloadLink:copy-own').length, 1)
+  assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 1)
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+  h.advance(60_000)
   await h.manager.sync()
   assert.equal(pushes, RECOVERY_LIMITS.repush)
-  assert.equal(h.current().phase, 'failed')
-  assert.equal(h.current().tempRemoved, true)
-  assert.equal(h.calls.filter(call => call === 'getOwnDownloadLink:copy-own').length, 3)
 })
 
 test('重推回执不明确时保留临时副本供核对，不执行清理', async () => {
@@ -370,20 +410,31 @@ test('重推回执不明确时保留临时副本供核对，不执行清理', as
   assert.equal(h.calls.some(call => call.startsWith('trashOwn') || call === 'emptyTrash'), false)
 })
 
-test('重推任务再次 416 时刷新个人云盘直链并使用新 GID，不重复转存', async () => {
+test('临时转存后的任务即使再次返回 416 也不重推，回收本次临时目录后停止', async () => {
   const h = setup()
   await prepareRecoveredDownload(h)
   h.tasks.set('gid-restored-1', { gid: 'gid-restored-1', ...error416 })
   await h.manager.sync()
   const job = h.current()
-  assert.equal(job.phase, 'downloading')
-  assert.equal(job.currentGid, 'gid-restored-2')
-  assert.equal(job.repushAttempts, 2)
+  assert.equal(job.phase, 'failed')
+  assert.equal(job.currentGid, 'gid-restored-1')
+  assert.equal(job.repushAttempts, 1)
   assert.equal(job.linkAttempts, 0)
+  assert.equal(job.restoreAttempts, 1)
+  assert.equal(job.tempRemoved, true)
+  assert.equal(job.cleanupReason, 'failed')
+  assert.match(job.lastError, /临时转存后的下载仍然失败.*不再自动转存或重推/)
   assert.equal(h.calls.filter(call => call === 'createTempFolder').length, 1)
   assert.equal(h.calls.filter(call => call === 'startRestore:folder-own:share-file:anc=folder-a,folder-b').length, 1)
-  assert.equal(h.calls.filter(call => call.startsWith('getOwnDownloadLink')).length, 2)
-  assert.equal(h.calls.some(call => call.startsWith('trashOwn') || call === 'emptyTrash'), false)
+  assert.equal(h.calls.filter(call => call.startsWith('getOwnDownloadLink')).length, 1)
+  assert.equal(h.calls.filter(call => call.startsWith('pushRecovered')).length, 1)
+  assert.equal(h.calls.filter(call => call === 'trashOwn:folder-own').length, 1)
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1)
+  assert.deepEqual(h.trash, [])
+  const externalCalls = h.calls.slice()
+  h.advance(60_000)
+  await h.manager.sync()
+  assert.deepEqual(h.calls, externalCalls, '终态后既不重推，也不再开启另一轮转存')
 })
 
 test('恢复任务连续丢失达到上限时保留现场并转人工核对', async () => {
@@ -550,10 +601,10 @@ test('清除已结束任务只移除完成的进度卡片，保留进行中的�
   assert.equal(h.current().phase, 'needs_review')
   const add = (gid, id) => h.manager.register({ gid, host: HOST, shareId: 'share-many', item: { id, name: id + '.mp4' } })
   add('gid-done', 'file-done')
-  add('gid-failed', 'file-failed')
+  add('gid-removed', 'file-removed')
   add('gid-active', 'file-active')
   h.tasks.set('gid-done', { gid: 'gid-done', status: 'complete' })
-  h.tasks.set('gid-failed', { gid: 'gid-failed', status: 'error', errorCode: '1', errorMessage: 'permission denied' })
+  h.tasks.set('gid-removed', { gid: 'gid-removed', status: 'removed' })
   h.tasks.set('gid-active', { gid: 'gid-active', status: 'active' })
   await h.manager.sync()
   const before = h.manager.snapshot()
@@ -584,4 +635,46 @@ test('仍有进行中或需人工核对的任务时不会把未结束的进度�
   assert.equal(current.jobs.length, 1)
   assert.equal(current.jobs[0].phase, 'watching')
   assert.ok(current.logs.length > 0)
+})
+
+test('自动恢复只跑一次；失败后仍可由用户手动发起新的一次临时转存', async () => {
+  let restores = 0
+  let folders = 0
+  const h = setup({
+    startRestore() {
+      restores++
+      if (restores === 1) throw new Error('transient network failure')
+      return 'copy-manual'
+    }
+  })
+  h.api.createTempFolder = async () => {
+    h.calls.push('createTempFolder')
+    return `folder-${++folders}`
+  }
+  h.register()
+  h.tasks.set('gid-direct', { gid: 'gid-direct', status: 'error', errorMessage: 'No URI available.' })
+  await h.manager.sync()
+  const automatic = h.current()
+  assert.equal(automatic.phase, 'failed')
+  assert.equal(automatic.restoreAttempts, 1)
+  assert.equal(automatic.tempRemoved, true)
+  assert.equal(restores, 1)
+
+  const manual = h.manager.register({
+    forceRestore: true, host: HOST, shareId: 'share-1', passCodeToken: 'pass-secret',
+    item: { id: 'share-file', name: 'movie.mkv', size: 42, path: ['movie.mkv'] }
+  })
+  assert.equal(manual.id, 'job-2')
+  assert.equal(manual.manualRestore, true)
+  const downloading = await h.manager.advance(manual.id)
+  assert.equal(downloading.phase, 'downloading')
+  assert.equal(downloading.manualRestore, true)
+  assert.equal(downloading.restoreAttempts, 1)
+  assert.equal(downloading.repushAttempts, 1)
+  assert.equal(downloading.containerId, 'folder-2')
+  assert.equal(downloading.ownId, 'copy-manual')
+  assert.equal(downloading.currentGid, 'gid-restored-1')
+  assert.equal(restores, 2)
+  assert.equal(h.history().find(job => job.id === 'job-1').phase, 'failed')
+  assert.equal(h.calls.filter(call => call === 'emptyTrash').length, 1, '第二个临时副本仍在下载，不提前清空回收站')
 })

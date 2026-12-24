@@ -276,7 +276,7 @@ dialog.pp-helper {
   .pp-helper .pp-temp-batch { padding:9px 14px; align-items:flex-start; }
 }
 
-/* 自动恢复日志：直链监控、HTTP 416、临时转存和个人云盘重推的分步记录。 */
+/* 自动恢复日志：直链监控、失败检测、临时转存和个人云盘重推的分步记录。 */
 .pp-helper .pp-recovery-toggle {
   position:relative; height:32px; padding:0 10px; border-radius:9px;
   color:#315990; background:#eff5ff; font-size:12px; font-weight:600;

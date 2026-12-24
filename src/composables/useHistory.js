@@ -2,7 +2,7 @@ import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { isFolder } from '../utils/queue.js'
 import { describe, folderStatus, historyScope, isSent, needsCheck, reconcile, recordFor, retryable } from '../utils/history.js'
 
-// 历史记录负责把 Aria2 任务映射回云盘文件；416 恢复的细节统一由 service.recovery 管理。
+// 历史记录负责把 Aria2 任务映射回云盘文件；失败恢复的细节统一由 service.recovery 管理。
 // 这里只读恢复任务快照，不再自行修复、取链或清理，因此不会出现两套清理逻辑互相覆盖。
 export function useHistory(source, service, config, stage, rows, chosen, trail) {
   const { readHistory, saveHistory, canPersist } = service.storage
@@ -176,14 +176,14 @@ export function useHistory(source, service, config, stage, rows, chosen, trail) 
       // 已改用个人云盘直链重推：让进度、完成和下载失败沿用正常的任务状态文案。
       repair = { ...prior, ownId, state: 'restored', message: '已从个人云盘重新推送，等待下载完成' }
     } else {
-      repair = { ...prior, ownId, state: 'repairing', message: '正在自动恢复下载链接' }
+      repair = { ...prior, ownId, state: 'repairing', message: '正在自动恢复下载' }
     }
     const effective = record
       ? { ...record, gid: job.currentGid || record.gid, repair }
       : record
     const view = describe(effective, tasks.value, offline.value)
     if (['restoring', 'repush_pending', 'cleaning'].includes(job.phase)) {
-      view.label = job.phase === 'cleaning' ? '正在清理临时文件' : '正在自动修复链接'
+      view.label = job.phase === 'cleaning' ? '正在清理临时文件' : '正在自动恢复下载'
     }
     return { ...view, record: effective }
   }

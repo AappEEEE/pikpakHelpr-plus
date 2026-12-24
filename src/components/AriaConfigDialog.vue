@@ -49,9 +49,9 @@ async function apply(save) {
       </div>
       <label>服务器下载目录<input v-model.trim="form.path" :placeholder="'留空则使用 ' + downloaderName(form.downloader) + ' 默认目录'"></label>
       <label>其他参数<input v-model.trim="form.params" placeholder="例如 split=5;max-connection-per-server=5"></label>
-      <p class="pp-note">直链优先：登录和匿名都先从分享页取直链，不预先转存。只有下载器实际报 HTTP 416 时才转存临时副本并重试，每次恢复最多尝试 3 次；下载失败时可在结果页手动点临时转存重试。</p>
-      <p class="pp-note"><b>安全清理：</b>下载成功后仅永久删除本次转存生成的独占临时目录和文件，并校验归属；仅当回收站没有其他内容时才执行清空确认。回收站里有任何非本次临时项时会保护性跳过清空，不会误删你原有的文件。</p>
-      <p v-if="form.downloader === 'mdm'" class="pp-note">MDM 设置：选项 → 远程 → aria2 RPC，勾选“响应 aria2 RPC 调用”和“允许网页使用”。默认地址为 http://127.0.0.1:6800/jsonrpc；如设置了密钥，请填到上方。网页下载器无法回传 416 任务状态，因此自动修复与清理仅对这里配置的下载器生效。</p>
+      <p class="pp-note">直链优先：登录和匿名都先从分享页取直链，不预先转存。Aria2 明确报告下载失败时，不论错误类型都自动转存一次临时副本、取得个人云盘直链并重推一次；恢复后的任务若仍然失败，不再自动重试。结果页仍可手动点“用临时转存重试”，每次手动重试也从新的一次开始。</p>
+      <p class="pp-note"><b>安全清理：</b>下载完成、恢复失败或用户放弃后，仅永久删除本次转存生成的独占临时目录和文件，并校验归属。仅当回收站原本为空且没有其他内容时才执行清空确认；回收站里已有文件或无法确认时会保护性跳过整桶清空，只精确清理本次任务对象，不会误删你原有的文件。</p>
+      <p v-if="form.downloader === 'mdm'" class="pp-note">MDM 设置：选项 → 远程 → aria2 RPC，勾选“响应 aria2 RPC 调用”和“允许网页使用”。默认地址为 http://127.0.0.1:6800/jsonrpc；如设置了密钥，请填到上方。MDM 页面无法回传任务下载状态，因此后台失败恢复与自动清理仅对这里配置的 Aria2/Motrix RPC 生效。</p>
       <p v-if="config.legacy" class="pp-note">保存后配置将写入此脚本的独立存储。旧版页面配置不会自动删除。</p>
       <p role="status">{{ notice }}</p>
     </div>

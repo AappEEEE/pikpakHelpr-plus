@@ -84,7 +84,7 @@ export function useAria2Connection() {
       // 登录与匿名都走同一条直链优先路径；响应解析兼容多种外层结构。
       const link = await resolveLink(item.id, getDownload)
       const gid = await submitLink(item, target, link, rpc)
-      // 只有已确认接收、且推送发生在分享页的直链任务才进入 416 自动监控队列。
+      // 只有已确认接收、且推送发生在分享页的直链任务才进入失败自动恢复监控队列。
       if (gid && shareContext) {
         recovery.register({ ...shareContext, gid })
       }

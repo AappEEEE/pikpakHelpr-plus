@@ -80,14 +80,6 @@ export function extractDownloadLink(payload) {
   return findDownloadLink(payload)?.url || ''
 }
 
-// 只有明确的 error 状态且错误文本指向 416 才触发转存；Aria2 的 errorCode 22 也用于其它 4xx。
-export function isHttp416(task) {
-  if (!task || task.status !== 'error') return false
-  if (String(task.errorCode ?? task.error_code ?? '') === '416') return true
-  const text = String(task.errorMessage || task.error_message || task.error || '')
-  return /\b416\b|range\s+not\s+satisfiable|requested\s+range/i.test(text)
-}
-
 // PikPak Drive 的真实任务状态是 phase=PHASE_TYPE_PENDING/RUNNING/COMPLETE/ERROR。
 // 少数兼容响应或测试使用 status/state；只有完全读不到状态时才参考 progress。
 export function classifyDriveTask(task) {

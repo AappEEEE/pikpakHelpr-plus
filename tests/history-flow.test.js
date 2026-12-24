@@ -129,7 +129,7 @@ test('显式临时转存回执随历史保存，并随恢复任务快照显示�
   assert.equal(info.record.repair.cleanupDoneAt,300)
 })
 
-test('自动 416 恢复状态覆盖直链显示，失败快照会通知批量等待立即停止', async t => {
+test('自动恢复状态覆盖直链显示，失败快照会通知批量等待立即停止', async t => {
   const {service,mount}=setup(t)
   let job
   service.recovery={jobFor:id=>id==='a'?job:null,sync:async()=>{}}
@@ -138,7 +138,7 @@ test('自动 416 恢复状态覆盖直链显示，失败快照会通知批量等
   const reopened=await mount()
   await reopened.send(file('a'),config)
   let info=reopened.status(file('a'))
-  assert.equal(info.label,'正在自动修复链接')
+  assert.equal(info.label,'正在自动恢复下载')
   assert.equal(info.record.repair.state,'repairing')
   assert.equal(info.temp,false)
   job={...job,phase:'downloading',currentGid:'gid-recovered',ownId:'own-a',repushAttempts:1,updatedAt:200}

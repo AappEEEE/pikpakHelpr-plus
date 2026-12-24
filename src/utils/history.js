@@ -89,8 +89,8 @@ export function describe(record, tasks, offline = false) {
   if (!live && ['active','waiting','paused'].includes(state)) state = 'accepted'
   let label = labels[state] || '已推送'
   const repair = record?.repair
-  if (repair?.state === 'repairing') label = '正在自动修复链接'
-  else if (state === 'error' && repair?.state === 'failed') label = '下载失败 · 自动修复未完成'
+  if (repair?.state === 'repairing') label = '正在自动恢复下载'
+  else if (state === 'error' && repair?.state === 'failed') label = '下载失败 · 自动恢复未完成'
   else if (state === 'complete' && repair?.cleanupError) label = '已完成 · 待清理任务'
   if (state === 'active' && live?.size > 0) label += ' ' + Math.min(99, Math.floor(100 * live.done / live.size)) + '%'
   if (offline && live) label += ' · 上次'
