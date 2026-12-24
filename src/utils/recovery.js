@@ -38,6 +38,13 @@ const notFound = error => /not.?found|not exist|不存在|\b404\b/i.test(errorTe
 const optionalId = value => typeof value === 'string' && value.trim() ? value.trim() : null
 const cleanupTargetOf = job => optionalId(job?.containerId) || optionalId(job?.ownId) || ''
 
+// 只有上一轮已确认没有遗留临时对象时才允许从日志再次手动发起；
+// 清理结果不确定（needs_review）或仍在运行时必须先处理原任务，避免叠出多份副本。
+export function canRetryRecoveryJob(job) {
+  if (!job || !['failed', 'abandoned'].includes(job.phase)) return false
+  return job.tempRemoved === true || !cleanupTargetOf(job)
+}
+
 export function emptyRecoveryState() {
   return { version: 1, jobs: [], logs: [] }
 }
@@ -81,6 +88,7 @@ export function normalizeRecoveryState(raw) {
       abandonRequested: value.abandonRequested === true,
       cancelAttempted: value.cancelAttempted === true,
       cancelWarning: typeof value.cancelWarning === 'string' ? redactLog(value.cancelWarning) : '',
+      retryOf: typeof value.retryOf === 'string' ? value.retryOf : '',
       lastError: typeof value.lastError === 'string' ? redactLog(value.lastError) : '',
       nextAt: number('nextAt'),
       createdAt: number('createdAt'),
@@ -194,6 +202,7 @@ export function createRecoveryManager(dependencies) {
         originalGid,
         currentGid: originalGid,
         manualRestore: forceRestore,
+        retryOf: typeof input.retryOf === 'string' ? input.retryOf : '',
         host: typeof input.host === 'string' ? input.host : '',
         shareId,
         passCodeToken: typeof input.passCodeToken === 'string' ? input.passCodeToken : '',
@@ -239,6 +248,48 @@ export function createRecoveryManager(dependencies) {
       try { logger?.warn?.('[PikPak助手][自动恢复] 登记任务失败：' + errorText(error)) } catch { /* ignore */ }
       return null
     }
+  }
+
+  // 仅由用户在恢复日志中显式调用。每次调用开启一个全新的任务及一次尝试预算，
+  // 不复用、不修改旧任务；旧任务是否已有遗留对象、当前是否在原分享页均由这里把关。
+  function retry(id, input = {}) {
+    const state = load()
+    const previous = state.jobs.find(job => job.id === id)
+    if (!previous) throw new Error('原恢复任务不存在，可能已被清除')
+    if (!canRetryRecoveryJob(previous)) {
+      if (previous.phase === 'needs_review') throw new Error('上一轮临时对象尚未确认清理，不能再次转存；请先核对原任务')
+      if (!isTerminal(previous)) throw new Error('该任务仍在处理中，请等待结束或先放弃原任务')
+      throw new Error('当前任务不支持再次手动下载')
+    }
+    const hasShareId = typeof input.shareId === 'string'
+    const shareId = hasShareId ? input.shareId.trim() : previous.shareId
+    if (!shareId || shareId !== previous.shareId) throw new Error('请返回该文件的原分享页后再重试')
+    const host = optionalId(input.host) || optionalId(previous.host)
+    if (!host) throw new Error('下载器配置不可用，请先检查下载器设置')
+    if (state.jobs.some(job => !isTerminal(job) && job.shareId === previous.shareId && job.source.fileId === previous.source.fileId)) {
+      throw new Error('该文件已有进行中的恢复任务，请等待结束，避免重复转存')
+    }
+    const job = register({
+      forceRestore: true,
+      shareId,
+      host,
+      passCodeToken: typeof input.passCodeToken === 'string' ? input.passCodeToken : '',
+      retryOf: previous.id,
+      item: {
+        id: previous.source.fileId,
+        name: previous.source.name,
+        size: previous.source.size,
+        path: previous.source.path,
+        parents: previous.source.ancestors
+      }
+    })
+    if (!job) throw new Error('恢复队列不可用或已满，未创建临时副本')
+    recordLog(
+      job.id, 'restore',
+      `用户手动重新下载（原任务 ${shortId(previous.originalGid)}）；上一轮临时对象已确认回收，本次重新开始且仍只尝试一次`,
+      'info'
+    )
+    return load().jobs.find(item => item.id === job.id) || job
   }
 
   async function readTrashIds() {
@@ -871,5 +922,5 @@ export function createRecoveryManager(dependencies) {
     throw new Error('恢复任务未在限定步数内完成，已保留状态并交由后台按上限继续')
   }
 
-  return { register, sync, snapshot, advance, abandon, clearLogs, clearFinishedJobs }
+  return { register, sync, snapshot, advance, abandon, retry, clearLogs, clearFinishedJobs }
 }

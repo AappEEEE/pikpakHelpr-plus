@@ -313,12 +313,17 @@ dialog.pp-helper {
 .pp-helper .pp-recovery-job p { margin:2px 0 0; overflow-wrap:anywhere; }
 .pp-helper .pp-recovery-job .pp-danger { padding:0; margin-top:5px; max-width:none; text-align:left; color:#ab3923; }
 .pp-helper .pp-recovery-job .pp-warning { padding:0; margin-top:5px; max-width:none; text-align:left; color:#8a5a16; }
-.pp-helper .pp-abandon-job {
+.pp-helper .pp-abandon-job,
+.pp-helper .pp-retry-job {
   flex:none; padding:3px 9px; border:1px solid #d9aaa0; border-radius:7px;
   background:#fff; color:#a03b2b; font:inherit; font-size:11px; font-weight:600; cursor:pointer;
 }
 .pp-helper .pp-abandon-job:hover:not(:disabled) { background:#fff3ef; }
-.pp-helper .pp-abandon-job:disabled { opacity:.62; cursor:default; }
+.pp-helper .pp-retry-job { border-color:#a9c4ec; color:#185bb7; white-space:nowrap; }
+.pp-helper .pp-retry-job:hover:not(:disabled) { background:#edf5ff; }
+.pp-helper .pp-abandon-job:disabled,
+.pp-helper .pp-retry-job:disabled { opacity:.62; cursor:default; }
+.pp-helper .pp-recovery-panel > .pp-recovery-notice { margin:4px 24px 8px; padding:8px 10px; border-radius:8px; background:#edf5ff; color:#1d4d8d; }
 .pp-helper .pp-recovery-phase {
   flex:none; padding:1px 7px; border-radius:6px; background:#e7efff; color:#20559f; font-weight:600; font-size:11px;
 }
@@ -341,6 +346,7 @@ dialog.pp-helper {
 @media(max-width:620px) {
   .pp-helper .pp-recovery-head { padding:12px 14px 4px; flex-wrap:wrap; gap:6px 10px; }
   .pp-helper .pp-recovery-head span { order:3; flex-basis:100%; }
+  .pp-helper .pp-recovery-panel > .pp-recovery-notice { margin:4px 14px 8px; }
   .pp-helper .pp-recovery-list { padding:0 14px 18px; }
   .pp-helper .pp-recovery-log { grid-template-columns:50px 68px minmax(0,1fr); gap:5px; }
 }

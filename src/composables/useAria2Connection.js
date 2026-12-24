@@ -134,6 +134,22 @@ export function useAria2Connection() {
     async advance(id) {
       try { return await recovery.advance(id) } finally { refreshRecovery() }
     },
+    async retry(id) {
+      let job
+      try {
+        if (!hasPikPakLogin()) throw new Error('未登录 PikPak，无法临时转存；请先在网页端登录并完成验证')
+        const onShare = isSharePage()
+        const target = validateConfig(getAriaConfig())
+        job = recovery.retry(id, {
+          shareId: onShare ? getShareId() : '',
+          host: target.host,
+          passCodeToken: onShare ? (getSharePageData()?.data?.pass_code_token || '') : ''
+        })
+        return await recovery.advance(job.id)
+      } finally {
+        refreshRecovery()
+      }
+    },
     async abandon(id) {
       try { return await recovery.abandon(id) } finally { refreshRecovery() }
     },

@@ -20,7 +20,7 @@ export default defineConfig({
         license: 'MIT',
         runAt: 'document-start',
         name: 'pikpak助手plus',
-        description: 'PikPak 网盘助手增强版：登录/匿名分享直链、下载失败仅一次自动恢复、精准清理临时副本、Aria2/Motrix/MDM 与账号额度',
+        description: 'PikPak 网盘助手增强版：登录/匿名分享直链、下载失败一次自动恢复、刷新后按需手动重试、精准清理临时副本、Aria2/Motrix/MDM 与账号额度',
         updateURL: 'https://github.com/AappEEEE/pikpakHelpr-plus/releases/latest/download/pikpakhelperplus.user.js',
         downloadURL: 'https://github.com/AappEEEE/pikpakHelpr-plus/releases/latest/download/pikpakhelperplus.user.js'
       },

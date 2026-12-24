@@ -7,9 +7,9 @@ import { isFolder, isVideo, scanSelection, submitBatch, mergeResult, linkInterva
 import { useHistory } from '../composables/useHistory.js'
 import { downloaderName } from '../utils/storage.js'
 import { parseSpaceQuota, parseTransferQuota, parseDailyQuota, formatDailyReset } from '../utils/quota.js'
-import { isSharePage } from '../utils/index.js'
+import { isSharePage, getShareId } from '../utils/index.js'
 import { receiptGid } from '../utils/aria.js'
-import { RECOVERY_LIMITS, RECOVERY_PHASES } from '../utils/recovery.js'
+import { RECOVERY_LIMITS, RECOVERY_PHASES, canRetryRecoveryJob } from '../utils/recovery.js'
 import { LOG_LABELS } from '../utils/log.js'
 import { useBatchSelection } from '../composables/useBatchSelection.js'
 import BatchFilter from './BatchFilter.vue'
@@ -48,7 +48,9 @@ const stoppingCheck = ref(false)
 const checks = ref(new Map())
 const retrying = ref(new Set())
 const abandoning = ref(new Set())
+const recoveryRetrying = ref(new Set())
 const cancellablePhases = ['watching', 'restoring', 'repush_pending', 'downloading']
+const currentShareId = sharePage ? getShareId() : ''
 const batch = ref({ active: false, cancel: false, index: 0, total: 0, current: '', waiting: false })
 const failedVideos = computed(() => result.value.failed.filter(isVideo))
 const recoveryJobs = computed(() => [...(service.recovery?.jobs || [])]
@@ -96,6 +98,42 @@ function clearRecoveryJobs() {
 }
 const canAbandon = job => cancellablePhases.includes(job.phase)
 const isPendingPush = job => job.mode === 'restore' || (job.manualRestore === true && job.phase === 'restoring')
+// 刷新后结果列表会清空，但失败的恢复任务仍在日志里；入口跟随持久化任务，不再依赖内存结果页。
+const canRetryFromJournal = job => Boolean(service.recovery?.retry && canRetryRecoveryJob(job))
+function recoveryRetryHint(job) {
+  if (!canRetryFromJournal(job)) return ''
+  if (!currentShareId || currentShareId !== job.shareId) return '请返回该文件的原分享页后再手动重试'
+  if (recoveryJobs.value.some(item => item.id !== job.id &&
+    !['done', 'failed', 'abandoned', 'needs_review'].includes(item.phase) &&
+    item.shareId === job.shareId && item.source?.fileId === job.source?.fileId)) {
+    return '该文件已有进行中的恢复任务，请等待结束'
+  }
+  if (recoveryRetrying.value.size || retrying.value.size || batch.value.active || stage.value === 'sending' || stage.value === 'scan') {
+    return '请等待当前推送、批量转存或手动恢复结束'
+  }
+  return ''
+}
+async function retryRecoveryJob(job) {
+  const hint = recoveryRetryHint(job)
+  if (hint) { notice.value = hint; return }
+  const name = job.source?.name || '分享文件'
+  const message = '确定手动重新下载？\n\n' + name + '\n\n' +
+    '1. 将开启一个新的手动任务：重新创建独立临时目录、转存一份新副本、获取个人云盘直链并重推一次。\n' +
+    '2. 不复用旧副本，也不会修改旧任务；本次手动操作只尝试一次，失败后不会自动开启下一轮。\n' +
+    '3. 确认下载完成或失败后，只回收新任务创建的临时目录和副本；若验证仍失败，新副本同样需要回收，请关注日志。'
+  if (!window.confirm(message)) return
+  recoveryRetrying.value.add(job.id)
+  notice.value = '正在为“' + name + '”重新临时转存并重推，请稍候…'
+  try {
+    const done = await service.recovery.retry(job.id)
+    notice.value = '已手动重新下载并推送到下载器：新 GID ' + recoveryId(done.currentGid) +
+      '。本次只推送一次；下载完成或失败后会按规则回收新任务的临时对象。'
+  } catch (error) {
+    notice.value = '手动重新下载未完成：' + (error?.message || '请查看最新恢复日志') + '。本次不会自动开启下一轮。'
+  } finally {
+    recoveryRetrying.value.delete(job.id)
+  }
+}
 async function abandonRecovery(job) {
   if (!canAbandon(job) || abandoning.value.has(job.id) || !service.recovery?.abandon) return
   const inProgress = isPendingPush(job)
@@ -495,7 +533,8 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
             title="只清除日志记录，不取消恢复任务，也不删除网盘文件" @click="clearRecoveryLogs">清除日志</button>
           <button class="pp-link" @click="showRecovery = false">返回下载助手</button>
         </div>
-        <p class="pp-note">Aria2 明确报告下载失败时，不论错误类型（包括 HTTP 416），只为当前分享文件自动尝试一次完整恢复：临时转存 → 个人云盘取链 → 重推。本次流程的任一步失败或恢复后的下载再次失败，都不会自动进行第二轮，临时对象按规则回收；网络波动造成的失败可在结果页手动重试。自动流程仅清理带本任务独立编号的临时目录/副本，清理前回收站非空或状态未知时绝不整桶清空。需要停止单个问题时点该任务的“放弃任务”：只取消关联的活动下载并回收本任务临时对象，不影响其它任务。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
+        <p class="pp-note">Aria2 明确报告下载失败时，不论错误类型（包括 HTTP 416），只为当前分享文件自动尝试一次完整恢复：临时转存 → 个人云盘取链 → 重推。本次流程的任一步失败或恢复后的下载再次失败，都不会自动进行第二轮，临时对象按规则回收。刷新页面后，已确认回收临时对象且尚未成功的任务卡片上仍提供“手动重新下载”；每次点击都是你新发起的一轮尝试。自动流程仅清理带本任务独立编号的临时目录/副本，清理前回收站非空或状态未知时绝不整桶清空。需要停止单个问题时点该任务的“放弃任务”：只取消关联的活动下载并回收本任务临时对象，不影响其它任务。手动“清空回收站”按钮不属于自动流程，会二次确认并永久清空整桶。日志不记录签名链接或 RPC 密钥。</p>
+        <p v-if="notice" class="pp-note pp-recovery-notice" role="status">{{ notice }}</p>
         <div class="pp-scroll pp-recovery-list">
           <div v-if="!recoveryJobs.length && !recoveryLogs.length" class="pp-empty">暂无自动恢复任务或日志</div>
           <template v-if="recoveryJobs.length">
@@ -512,6 +551,9 @@ onUnmounted(() => { stopping.value = true; batch.value.cancel = true; generation
                 <button v-if="canAbandon(job)" class="pp-abandon-job" :disabled="abandoning.has(job.id) || job.abandonRequested"
                   :title="isPendingPush(job) ? '只放弃此任务：尽力取消尚未确认的推送并回收本次已创建的临时对象，不影响其它任务' : '只放弃此任务：取消关联的活动下载并回收本次临时对象，不影响其它任务'"
                   @click="abandonRecovery(job)">{{ abandoning.has(job.id) || job.abandonRequested ? '放弃中…' : '放弃任务' }}</button>
+                <button v-if="canRetryFromJournal(job)" class="pp-retry-job" :disabled="Boolean(recoveryRetryHint(job))"
+                  :title="recoveryRetryHint(job) || '手动再试一次：重新创建独立临时目录、临时转存、取个人云盘直链并重推；不复用旧副本'"
+                  @click="retryRecoveryJob(job)">{{ recoveryRetrying.has(job.id) ? '重新转存中…' : '重新下载（手动）' }}</button>
               </div>
               <p>原 GID {{ recoveryId(job.originalGid) }}<template v-if="job.currentGid !== job.originalGid"> → 新 GID {{ recoveryId(job.currentGid) }}</template>
                 · 转存 {{ job.restoreAttempts }}/{{ RECOVERY_LIMITS.restore }}
